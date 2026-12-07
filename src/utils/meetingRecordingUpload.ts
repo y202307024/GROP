@@ -5,8 +5,10 @@
  */
 import { supabase } from '../services/supabaseClient';
 import { getApiBase } from './apiBase';
+import { bearerHeaders } from './authHeader';
 import { addGroupMember } from './joinGroup';
-import { readSessionMeetingId } from './liveMeeting';
+import { appendMeetingChat, readSessionMeetingId } from './liveMeeting';
+import type { MeetingChatMessage } from './meetingChat';
 import { notifyGroupMembers } from './notifications';
 import { rememberLastMeeting } from './lastMeeting';
 import {
@@ -93,10 +95,8 @@ function explainVideoSaveError(message: string) {
 }
 
 async function storeVideoFile(input: SaveInput): Promise<StoredVideo> {
-  const uploadToken = import.meta.env.VITE_MEETING_UPLOAD_TOKEN as string | undefined;
   // Content-Type은 브라우저가 경계 문자열을 붙여야 해서 여기서 지정하지 않습니다.
-  const headers: Record<string, string> = {};
-  if (uploadToken) headers['x-upload-token'] = uploadToken;
+  const headers = await bearerHeaders();
 
   // 브라우저가 R2로 직접 올리면 전송이 끊깁니다. 파일은 서버가 받아 R2에 넣습니다.
   const form = new FormData();
@@ -114,7 +114,7 @@ async function storeVideoFile(input: SaveInput): Promise<StoredVideo> {
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : '네트워크 오류';
-    throw new Error(`녹화본을 서버에 보내지 못했습니다. 서버가 켜져 있는지 확인해 주세요. (${msg})`);
+    throw new Error(`녹화본을 서버에 보내지 못했습니다. 서버가 켜져 있는지 확인해 주세요. (${msg})`, { cause: err });
   }
   if (!uploadRes.ok) {
     const errBody = await uploadRes.json().catch(() => ({}));
@@ -236,14 +236,19 @@ export async function uploadBlobAndInsert(input: SaveInput): Promise<
 
   const existingId = input.meetingId || null;
   if (existingId) {
+    // 첨부가 비어 있으면 이미 올려 둔 파일을 지우지 않습니다. 끝난 회의의 문서가 문서 탭에서 사라집니다.
+    const keepFiles = Array.isArray(input.attachments) && input.attachments.length > 0;
+    // chat_log는 통째로 덮지 않습니다. 이미 남겨 둔 이전 채팅이 녹화 저장 때 지워지지 않게 합칩니다.
     const placed = await placeVideoOnMeeting(existingId, {
       ...videoFields,
       title: input.title,
-      attachments: input.attachments,
-      chat_log: input.chatLog,
+      ...(keepFiles ? { attachments: input.attachments } : {}),
     }, input.replaceExistingVideo === true);
     if (placed.status === 'error') return { ok: false, error: explainVideoSaveError(placed.message) };
     if (placed.status === 'updated') {
+      if (Array.isArray(input.chatLog)) {
+        await appendMeetingChat(existingId, input.chatLog as MeetingChatMessage[]);
+      }
       rememberLastMeeting(existingId);
       await rememberStartedAt(existingId, input.startedAt);
       await notifySaved(existingId);

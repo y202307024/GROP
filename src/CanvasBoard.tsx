@@ -1,6 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { supabase } from './services/supabaseClient';
-import ExcalidrawToolbar, { toolShortcutMap, type ExcalidrawTool } from './components/ExcalidrawToolbar';
+import ExcalidrawToolbar, { type ExcalidrawTool } from './components/ExcalidrawToolbar';
 // 타임랩스 사이드 패널 컴포넌트 import (현재 비활성화)
 import CanvasViewportControls from './components/CanvasViewportControls';
 import { colorWithOpacity, drawShapeTool, drawStamp, drawText, shapeDashArray, textFontSize, type ShapeTool } from './canvasShapeUtils';
@@ -10,14 +10,27 @@ import { dedupeBoardsById, getBoardOptionLabel } from './timelapseApi';
 import cb from './CanvasBoard.module.css';
 import { RoomEvent } from 'livekit-client';
 import { useMaybeRoomContext } from '@livekit/components-react';
-import BoardFilePreview from './components/BoardFilePreview';
+import { SignedBoardFilePreview } from './components/BoardFilePreview';
 import { expandedFileSize, getFilePreviewKind } from './filePreviewUtils';
 import { rasterizeBoardFile } from './rasterizeBoardFile';
-import { chatFileUrl, displayFileName, formatChatFileSize, MAX_CHAT_FILE_BYTES } from './utils/meetingChat';
+import { displayFileName, formatChatFileSize, MAX_CHAT_FILE_BYTES } from './utils/meetingChat';
 import { getAppShellScale } from './hooks/useAppShellScale';
-import StickyNoteOverlay, { type PlacedSticky, type StickyEditMode } from './components/StickyNoteOverlay';
+import StickyNoteOverlay, { type PlacedSticky } from './components/StickyNoteOverlay';
 
 const MEETING_BOARD_TOPIC = 'meeting-board';
+
+/** 숫자 키로 도구를 고릅니다. 툴바 버튼 순서와 같습니다. */
+const TOOL_SHORTCUTS: Record<string, ExcalidrawTool> = {
+  '2': 'rectangle',
+  '3': 'diamond',
+  '4': 'ellipse',
+  '5': 'arrow',
+  '6': 'line',
+  '7': 'pen',
+  '8': 'text',
+  '9': 'image',
+  '0': 'eraser',
+};
 /** 회의방 펜/지우개 획 실시간 동기화 (Supabase Realtime 병목 회피) */
 const MEETING_BOARD_STROKE_TOPIC = 'meeting-board-stroke';
 
@@ -175,11 +188,15 @@ type Props = {
 export type CanvasBoardHandle = {
   clearBoard: () => void;
   getCanvasElement: () => HTMLCanvasElement | null;
+  /** 아직 저장 중인 획을 끝까지 넣습니다. 녹화 없이 나가도 보드가 남게 할 때 씁니다. */
+  flushBoardWrites: () => Promise<void>;
+  /** 지금 보고 있는 화이트보드 이름. 녹화 종료 때 회의 제목으로 씁니다. */
+  getBoardTitle: () => string;
   pickTool: (tool: ExcalidrawTool) => void;
   toggleLibrary: () => void;
-  /** 보이는 화면을 한 번 더 클릭하면 그 위치에 메모장을 붙입니다. */
+  /** 메모 작성 창을 띄웁니다. 추가를 눌러야 보드에 붙습니다. */
   addStickyNote: () => void;
-  /** 메모장 클릭 배치 모드를 끕니다. */
+  /** 메모 작성 창을 닫습니다. */
   cancelStickyPlace: () => void;
   /** 펜/도형 획 색·굵기·불투명도·점선 (하단 서브메뉴와 연동) */
   setStrokeStyle: (style: {
@@ -213,6 +230,81 @@ export type CanvasBoardHandle = {
 type Point = { x: number; y: number };
 
 type Board = { id: string; title: string; created_at: string };
+
+function lastUsedBoardKey(groupId: string) {
+  return `grop-last-group-board:${groupId}`;
+}
+
+/** 이 브라우저에서 이 그룹에 마지막으로 열어 둔 보드입니다. */
+function readRememberedGroupBoard(groupId: string) {
+  try {
+    return localStorage.getItem(lastUsedBoardKey(groupId));
+  } catch {
+    return null;
+  }
+}
+
+function rememberGroupBoard(groupId: string, boardId: string) {
+  try {
+    localStorage.setItem(lastUsedBoardKey(groupId), boardId);
+  } catch {
+    // 저장이 막혀도 이번 화면의 보드는 그대로 둡니다.
+  }
+}
+
+/** 그룹에서 이 보드를 마지막으로 연 시각을 남깁니다. 칸이 없으면 넘깁니다. */
+function touchGroupBoardUsed(boardId: string) {
+  void supabase
+    .from('boards')
+    .update({ last_used_at: new Date().toISOString() })
+    .eq('id', boardId)
+    .then(({ error }) => {
+      if (error && !/last_used_at/i.test(error.message)) {
+        console.warn('보드 사용 시각 저장 실패:', error.message);
+      }
+    });
+}
+
+/**
+ * 기존 보드로 열 한 장을 고릅니다.
+ * 그룹이 마지막으로 연 보드, 이 브라우저가 기억한 보드, 마지막으로 그린 보드 순입니다.
+ */
+async function pickLastUsedGroupBoard(groupId: string, list: Board[]): Promise<Board | null> {
+  if (list.length === 0) return null;
+  const ids = list.map((board) => board.id);
+
+  const stamped = await supabase
+    .from('boards')
+    .select('id, last_used_at')
+    .in('id', ids)
+    .order('last_used_at', { ascending: false, nullsFirst: false })
+    .limit(1);
+  if (!stamped.error) {
+    const row = stamped.data?.[0] as { id?: string; last_used_at?: string | null } | undefined;
+    if (row?.id && row.last_used_at) {
+      const found = list.find((board) => board.id === row.id);
+      if (found) return found;
+    }
+  }
+
+  const remembered = readRememberedGroupBoard(groupId);
+  const fromBrowser = remembered ? list.find((board) => board.id === remembered) : undefined;
+  if (fromBrowser) return fromBrowser;
+
+  const latestEvent = await supabase
+    .from('board_events')
+    .select('board_id')
+    .in('board_id', ids)
+    .order('ts', { ascending: false })
+    .limit(1);
+  if (!latestEvent.error) {
+    const eventBoardId = (latestEvent.data?.[0] as { board_id?: string } | undefined)?.board_id;
+    const drawn = eventBoardId ? list.find((board) => board.id === eventBoardId) : undefined;
+    if (drawn) return drawn;
+  }
+
+  return list[0] ?? null;
+}
 
 type StrokeTool = 'pen' | 'eraser';
 type EventType =
@@ -303,6 +395,42 @@ function filterUndoneEvents(events: BoardEventRow[]): BoardEventRow[] {
   });
 }
 
+/** 실행 취소로 빠진 획. 다시 그리기 뒤에 진행 중 획을 되살릴 때 이 획은 제외합니다. */
+function collectUndoneStrokeIds(events: BoardEventRow[]): Set<string> {
+  const undoneStrokes = new Set<string>();
+  for (const ev of events) {
+    if (ev.type !== 'history.undo' && ev.type !== 'history.redo') continue;
+    const target = (ev.payload as HistoryTogglePayload | null)?.target;
+    if (!target || !('strokeId' in target)) continue;
+    if (ev.type === 'history.undo') undoneStrokes.add(target.strokeId);
+    else undoneStrokes.delete(target.strokeId);
+  }
+  return undoneStrokes;
+}
+
+/**
+ * 다시 그리기에 포함된 획의 점 개수입니다.
+ * null 이면 stroke.end 까지 있어 이미 끝난 획입니다. 0 이면 이 목록에 없습니다.
+ */
+function openStrokePointCount(events: BoardEventRow[], strokeId: string): number | null {
+  let count = 0;
+  let seen = false;
+  for (const ev of events) {
+    const payload = ev.payload as { strokeId?: string; points?: Point[] } | null;
+    if (!payload || payload.strokeId !== strokeId) continue;
+    if (ev.type === 'stroke.begin') {
+      seen = true;
+      count = 1;
+    } else if (ev.type === 'stroke.append' && Array.isArray(payload.points)) {
+      seen = true;
+      count += payload.points.length;
+    } else if (ev.type === 'stroke.end') {
+      return null;
+    }
+  }
+  return seen ? count : 0;
+}
+
 type StrokeBeginPayload = {
   strokeId: string;
   tool: StrokeTool;
@@ -324,6 +452,31 @@ type StrokeAppendPayload = {
 
 type StrokeEndPayload = {
   strokeId: string;
+  /** 이 획의 마지막 append 번호. 빈 번호가 있으면 end를 미룹니다. */
+  lastLiveSeq?: number;
+};
+
+/** 순서가 바뀐 append. seq가 없으면 예전 이벤트입니다. */
+type HeldAppend = { seq: number | null; points: Point[] };
+
+type StrokeStyleSnap = {
+  tool: StrokeTool;
+  color: string;
+  size: number;
+  opacity: number;
+  dash: 'solid' | 'dashed';
+};
+
+/** 보드를 다시 그리기 직전에 들고 있는, 아직 끝나지 않은 획입니다. */
+type PreservedStroke = {
+  strokeId: string;
+  local: boolean;
+  style: StrokeStyleSnap | null;
+  points: Point[];
+  held: HeldAppend[];
+  nextSeq: number;
+  endPending: boolean;
+  lastLiveSeq: number | null;
 };
 
 type ShapeAddPayload = {
@@ -512,8 +665,9 @@ function resizePlacedImage(img: PlacedImage, handle: ImageResizeHandle, p: Point
   const bottom = img.y + img.height;
   let x = img.x;
   let y = img.y;
-  let w = img.width;
-  let h = img.height;
+  // 아래 네 갈래가 모두 다시 넣습니다. 처음 값을 두면 한 번도 안 읽혀 린트에 걸립니다.
+  let w: number;
+  let h: number;
 
   if (handle === 'se') {
     w = Math.max(MIN_IMAGE_DRAW_SIZE, p.x - img.x);
@@ -562,8 +716,8 @@ function resizePlacedFile(file: PlacedFile, handle: ImageResizeHandle, p: Point)
   const bottom = file.y + file.height;
   let x = file.x;
   let y = file.y;
-  let w = file.width;
-  let h = file.height;
+  let w: number;
+  let h: number;
 
   if (handle === 'se') {
     w = Math.max(MIN_FILE_CARD_W, p.x - file.x);
@@ -585,8 +739,20 @@ function resizePlacedFile(file: PlacedFile, handle: ImageResizeHandle, p: Point)
   return { ...file, x, y, width: w, height: h };
 }
 
-function drawFileCard(_ctx: CanvasRenderingContext2D, _file: PlacedFile) {
+function drawFileCard(ctx: CanvasRenderingContext2D, file: PlacedFile) {
   // 파일 카드는 HTML로만 그립니다. 캔버스에 칠하면 펼친 파일 위 그림이 가려집니다.
+  void ctx;
+  void file;
+}
+
+/** LiveKit 참가자 객체에서 identity가 있을 때만 꺼냅니다. any로 단정하지 않습니다. */
+function asLiveKitParticipant(participant: unknown): { identity: unknown; metadata?: string } | null {
+  if (!participant || typeof participant !== 'object' || !('identity' in participant)) return null;
+  const record = participant as { identity?: unknown; metadata?: unknown };
+  return {
+    identity: record.identity,
+    metadata: typeof record.metadata === 'string' ? record.metadata : undefined,
+  };
 }
 
 type TextAddPayload = {
@@ -670,8 +836,8 @@ function resizeTextDraft(draft: TextDraft, handle: ImageResizeHandle, p: Point):
   const bottom = draft.y + draft.height;
   let x = draft.x;
   let y = draft.y;
-  let w = draft.width;
-  let h = draft.height;
+  let w: number;
+  let h: number;
 
   if (handle === 'se') {
     w = Math.max(MIN_TEXT_BOX, p.x - draft.x);
@@ -770,6 +936,8 @@ type StickyAddPayload = {
   color: string;
   text: string;
   drawing: string;
+  /** 메모를 연 사람. 그 사람만 글을 고칩니다. */
+  authorId?: string;
 };
 
 type StickyUpdatePayload = {
@@ -865,16 +1033,51 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
   const strokeStartPointRef = useRef<Point | null>(null);
   const pendingChunkRef = useRef<Point[]>([]);
   const chunkTimerRef = useRef<number | null>(null);
+  /**
+   * 보드 비트맵이 월드 좌표에서 차지하는 범위입니다.
+   * origin 은 월드 (0,0) — 처음 연 화면의 왼쪽 위 — 이 비트맵 안에서 떨어진 거리이고,
+   * 화면을 옮기면 그 방향으로 이 범위가 늘어나 그릴 수 있는 끝이 생기지 않습니다.
+   */
+  const boardExtentRef = useRef<{
+    originX: number;
+    originY: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  /** getPoint·스포이트가 읽는 원점. boardExtentRef 와 항상 같이 갱신합니다. */
+  const boardOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const [boardFrame, setBoardFrame] = useState<{
+    originX: number;
+    originY: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  /** 보드를 바꾸기 전에 아직 저장 중인 획을 끝냅니다. flushChunk가 생긴 뒤 채웁니다. */
+  const flushBoardWritesRef = useRef<() => Promise<void>>(async () => {});
   const strokeWriteChainRef = useRef<Promise<void>>(Promise.resolve());
   /** 획별 append 순번 — LiveKit·DB payload에 넣어 Realtime 중복을 막습니다. */
   const strokeLiveSeqByIdRef = useRef<Map<string, number>>(new Map());
   /** LiveKit 또는 Realtime으로 이미 적용한 stroke 키 */
   const appliedLiveStrokeKeysRef = useRef<Set<string>>(new Set());
   const remoteLastPointByStrokeRef = useRef<Map<string, Point>>(new Map());
-  const remotePendingAppendsRef = useRef<Map<string, Point[][]>>(new Map());
+  /** begin이 없거나 liveSeq가 비어 있어 아직 못 그린 append */
+  const remotePendingAppendsRef = useRef<Map<string, HeldAppend[]>>(new Map());
   const remotePendingEndsRef = useRef<Set<string>>(new Set());
+  /** 획마다 다음에 그릴 liveSeq. 빠진 번호는 그 뒤에 온 점을 들고 기다립니다. */
+  const remoteNextSeqRef = useRef<Map<string, number>>(new Map());
+  /** stroke.end가 알려 준 마지막 번호. null이면 예전 클라이언트입니다. */
+  const remoteEndSeqRef = useRef<Map<string, number | null>>(new Map());
+  /** end를 미룬 획. 빈 칸이 채워진 뒤에 실행취소 스냅샷을 남깁니다. */
+  const remoteEndDeferredRef = useRef<Set<string>>(new Set());
+  /** 아직 끝나지 않은 원격 획의 점. 보드를 다시 그린 뒤 저장 전 꼬리를 다시 칠합니다. */
+  const remoteStrokePointsRef = useRef<Map<string, Point[]>>(new Map());
+  /** 이 화면에서 그리고 있는 획의 점. 다시 그리기로 지워지지 않게 들고 있습니다. */
+  const localStrokePointsRef = useRef<Point[] | null>(null);
   const replayTimerRef = useRef<number | null>(null);
   const isReplayingRef = useRef(false);
+  /** 보드를 다시 그리는 동안 메모·도형을 한 장씩 지웠다 붙이지 않습니다. */
+  const deferOverlayPaintRef = useRef(false);
+  const overlayPaintGenRef = useRef(0);
   const strokeStyleByIdRef = useRef<Map<string, {
     tool: StrokeTool;
     color: string;
@@ -999,6 +1202,8 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
   const [showLibrary, setShowLibrary] = useState(false);
   const [pendingStampKind, setPendingStampKind] = useState<'rect' | 'circle' | 'triangle' | null>(null);
   const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
+  /** 드래그 중 이동은 렌더 전에도 최신 값이 필요해서 ref 로 같이 둡니다. */
+  const panOffsetRef = useRef({ x: 0, y: 0 });
   const [zoomIndex, setZoomIndex] = useState(DEFAULT_ZOOM_INDEX);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -1013,8 +1218,6 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
   const [selectedShapeId, setSelectedShapeId] = useState<string | null>(null);
   const [placedStickies, setPlacedStickies] = useState<PlacedSticky[]>([]);
   const [selectedStickyId, setSelectedStickyId] = useState<string | null>(null);
-  const [stickyEditMode, setStickyEditMode] = useState<StickyEditMode>('text');
-  const [stickyPenColor, setStickyPenColor] = useState('#222222');
   const [color, setColor] = useState('#111827');
   const [size, setSize] = useState(6);
   // 펜 전용: 불투명도 · 실선/점선
@@ -1045,6 +1248,13 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
   /** 메모장 도구: 다음 캔버스 클릭 위치에 붙입니다. */
   const [stickyPlaceMode, setStickyPlaceModeState] = useState(false);
   const stickyPlaceModeRef = useRef(false);
+  /** 아직 보드에 붙지 않은 메모. x,y는 보드 좌표라 고정을 눌러도 끌어 둔 자리에 남습니다. */
+  const [stickyDraft, setStickyDraft] = useState<{ text: string; color: string; x: number; y: number; width: number; height: number } | null>(null);
+  const stickyDraftRef = useRef(stickyDraft);
+  stickyDraftRef.current = stickyDraft;
+  const stickyDraftDragRef = useRef<{ startPoint: Point; x: number; y: number } | null>(null);
+  /** 방금 붙인 클릭이 새 메모의 고정 버튼을 다시 누르지 않게 막습니다. */
+  const stickyPinAtRef = useRef(0);
 
   const [actorId, setActorId] = useState<string>('unknown');
 
@@ -1140,6 +1350,11 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
    * (예전엔 입장 직후 선택창에서만 알려서, 회의 중 "새 보드"·목록 변경이 나에게만 반영됐습니다.)
    */
   const announceBoardSelection = (id: string, title: string) => {
+    // 목록이 자동으로 고른 보드가 아니라, 실제로 연 보드만 마지막 사용으로 남깁니다.
+    if (id && isGroupCanvas && groupId) {
+      rememberGroupBoard(groupId, id);
+      touchGroupBoardUsed(id);
+    }
     if (!meetingMode || !localParticipant || !id) return;
     const payload: MeetingBoardMessage = {
       type: 'board:selected',
@@ -1165,9 +1380,8 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       setShowInitChoice(true);
     };
 
-    if (room.state !== 'connected') {
-      initChoiceHandledRef.current = false;
-    }
+    // 연결이 잠깐 끊겨도 보드 선택창을 다시 열지 않습니다.
+    // 녹화 저장처럼 연결이 흔들릴 때 새 보드로 바뀌고, 열려 있던 그림이 지워지던 원인입니다.
 
     ensureInitChoice();
 
@@ -1231,15 +1445,25 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
         return;
       }
 
-      setBoardId(msg.boardId);
-      if (msg.title) setBoardTitle(msg.title);
-      // 다른 사람이 방금 만든 보드는 내 목록에 없어서 선택칸이 비어 보이므로 목록에도 넣습니다.
-      setBoards((list) =>
-        list.some((b) => b.id === msg.boardId)
-          ? list
-          : [{ id: msg.boardId, title: msg.title ?? '새 보드', created_at: new Date().toISOString() }, ...list],
-      );
+      // 저장이 끝나기 전에 보드를 바꾸면 이전 보드 내용이 빠지므로, 최신 선택만 나중에 적용합니다.
       latestBoardSelectionRef.current = msg;
+      void (async () => {
+        await flushBoardWritesRef.current();
+        if (latestBoardSelectionRef.current !== msg) return;
+        setBoardId(msg.boardId);
+        if (msg.title) setBoardTitle(msg.title);
+        // 방에 이미 열려 있던 보드도 이 그룹의 마지막 사용 보드로 남깁니다.
+        if (groupId && msg.boardId) {
+          rememberGroupBoard(groupId, msg.boardId);
+          touchGroupBoardUsed(msg.boardId);
+        }
+        // 다른 사람이 방금 만든 보드는 내 목록에 없어서 선택칸이 비어 보이므로 목록에도 넣습니다.
+        setBoards((list) =>
+          list.some((b) => b.id === msg.boardId)
+            ? list
+            : [{ id: msg.boardId, title: msg.title ?? '새 보드', created_at: new Date().toISOString() }, ...list],
+        );
+      })();
     };
 
     // 요청한 사람에게만 내가 지금 보고 있는 보드를 알려 줍니다.
@@ -1272,9 +1496,8 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
 
     const handler = (payload: Uint8Array, participant?: unknown, _kind?: unknown, topic?: string) => {
       if (topic && topic !== MEETING_BOARD_TOPIC) return;
-      const sender = participant && 'identity' in (participant as any)
-        ? String((participant as any).identity)
-        : undefined;
+      const senderRecord = asLiveKitParticipant(participant);
+      const sender = senderRecord ? String(senderRecord.identity) : undefined;
       // localParticipant가 아직 없으면 identity 비교를 건너뜁니다.
       if (sender && sender === localParticipant?.identity) return;
 
@@ -1292,9 +1515,9 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     // 주의: 이 이벤트의 첫 인자는 "바뀌기 전" metadata 입니다(livekit-client 규약).
     // 그 값을 쓰면 새 보드로 바뀐 직후 이전 보드로 되돌아가므로, 참가자의 현재 metadata 를 읽습니다.
     const participantMetadataHandler = (_prevMetadata: string | undefined, participant?: unknown) => {
-      if (!participant || !room) return;
-      if (!('identity' in (participant as any))) return;
-      const remote = participant as { identity: string; metadata?: string };
+      if (!room) return;
+      const remote = asLiveKitParticipant(participant);
+      if (!remote) return;
       if (remote.identity === localParticipant?.identity) return;
       const msg = decodeMeetingBoardMetadata(remote.metadata);
       if (!msg) return;
@@ -1376,6 +1599,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     setAskNewBoardName(false);
     initChoiceHandledRef.current = true;
     markMeetingBoardReady();
+    await flushBoardWritesRef.current();
     try {
       // 사용자가 적은 이름을 그대로 저장합니다. group_id 가 있으면 그룹 보드 목록에도 나옵니다.
       const title = chosen;
@@ -1384,8 +1608,14 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       if (isGroupCanvas && groupId) insertPayload.group_id = groupId;
       let { data, error } = await supabase.from('boards').insert([insertPayload]).select().limit(1).single();
       // group_id 컬럼이 없는 DB(마이그레이션 전)에서는 제목 접두어만으로 저장합니다.
-      if (error?.message?.includes('group_id') && insertPayload.group_id) {
-        ({ data, error } = await supabase.from('boards').insert([{ title }]).select().limit(1).single());
+      if (error?.message?.includes('group_id') && insertPayload.group_id && groupId) {
+        // 그룹 칸이 없으면 제목 접두어로 남겨, 녹화 없이도 그룹 보드 목록에서 찾습니다.
+        ({ data, error } = await supabase
+          .from('boards')
+          .insert([{ title: `${GROUP_BOARD_TITLE_PREFIX}${groupId}::${title}` }])
+          .select()
+          .limit(1)
+          .single());
       }
       if (error) throw error;
       if (data && data.id) {
@@ -1410,7 +1640,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
   };
 
   // 초기 선택창에서 '기존 보드 불러오기'를 눌렀을 때 실행되는 함수입니다.
-  // 이미 저장된 보드 중 가장 최근 보드를 찾아서 현재 캔버스에 연결합니다.
+  // 그룹에서는 만든 순서가 아니라, 마지막으로 사용하던 보드를 다시 엽니다.
   const handleUseExistingBoardChoice = async () => {
     if (!canChangeBoard) {
       alert('보드 변경 권한이 없습니다.');
@@ -1419,11 +1649,12 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     setShowInitChoice(false);
     initChoiceHandledRef.current = true;
     markMeetingBoardReady();
+    await flushBoardWritesRef.current();
     try {
-      // 그룹 회의에서는 다른 그룹 보드가 섞이지 않도록 이 그룹의 최신 보드만 고릅니다.
+      // 그룹 회의에서는 다른 그룹 보드가 섞이지 않게, 이 그룹에서 마지막으로 연 보드를 고릅니다.
       let board: Board | null = null;
       if (isGroupCanvas && groupId) {
-        board = (await fetchGroupBoards(groupId))[0] ?? null;
+        board = await pickLastUsedGroupBoard(groupId, await fetchGroupBoards(groupId));
       } else {
         const { data, error } = await supabase.from('boards').select('*').order('created_at', { ascending: false }).limit(1).maybeSingle();
         if (!error && data && data.id) board = data as Board;
@@ -1472,6 +1703,9 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
 
   const activeTool = spacePressed ? 'hand' : tool;
   const zoomScale = ZOOM_STEPS[zoomIndex];
+  /** 리사이즈 콜백은 첫 렌더에 고정되므로, 확대 배율은 ref 로 읽습니다. */
+  const zoomScaleRef = useRef(zoomScale);
+  zoomScaleRef.current = zoomScale;
   const zoomPercent = Math.round(zoomScale * 100);
   const isShapeTool = (t: Tool): t is ShapeTool =>
     t === 'rectangle' || t === 'diamond' || t === 'triangle' || t === 'pentagon' || t === 'hexagon' || t === 'star' || t === 'ellipse' || t === 'arrow' || t === 'line' || t === 'elbowArrow' || t === 'curveArrow';
@@ -1521,20 +1755,19 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       selectPlacedImage(null);
     }
     // 손 도구가 아니면 배치된 텍스트·도형 선택을 해제합니다.
+    // 화면을 내린 위치는 펜·도형으로 돌아가도 유지합니다. 여기서 0으로 되돌리면 다시 그릴 때 원래 화면으로 튀어 올라갑니다.
     if (next !== 'hand') {
       selectPlacedText(null);
       selectPlacedShape(null);
-    }
-    if (next !== 'hand' && tool === 'hand') {
-      setPanOffset({ x: 0, y: 0 });
     }
     // 지우개가 아니면 영역 지우기 드래그를 끕니다.
     if (next !== 'eraser') {
       setAreaEraseMode(false);
     }
-    // 다른 보드 도구를 고르면 메모 클릭 배치를 끕니다.
+    // 다른 보드 도구를 고르면 아직 붙이지 않은 메모 초안을 닫습니다.
     stickyPlaceModeRef.current = false;
     setStickyPlaceModeState(false);
+    setStickyDraft(null);
     setTool(next);
     if (next === 'text') {
       startTextInViewRef.current();
@@ -1615,7 +1848,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
         removePlacedImageRef.current(selectedImageIdRef.current);
         return;
       }
-      const mapped = toolShortcutMap[e.key];
+      const mapped = TOOL_SHORTCUTS[e.key];
       if (mapped) pickTool(mapped);
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -1639,6 +1872,181 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     return ctx;
   };
 
+  const boardDeviceScale = () => (window.devicePixelRatio || 1) * getAppShellScale();
+
+  /** 월드 좌표가 처음 화면의 왼쪽 위에 맞게 캔버스 변환을 다시 겁니다. */
+  const applyBoardTransform = () => {
+    const extent = boardExtentRef.current;
+    const ctx = ctxRef.current ?? ensureContext();
+    if (!extent || !ctx) return;
+    const dpr = boardDeviceScale();
+    ctx.setTransform(dpr, 0, 0, dpr, extent.originX * dpr, extent.originY * dpr);
+  };
+
+  /** 비트맵을 현재 boardExtentRef 크기로 맞추고, 기존 그림은 제자리(shift 만큼 민 자리)에 둡니다. */
+  const commitBoardBitmap = (shiftCssX = 0, shiftCssY = 0) => {
+    const canvas = canvasRef.current;
+    const extent = boardExtentRef.current;
+    if (!canvas || !extent) return;
+
+    const dpr = boardDeviceScale();
+    boardOriginRef.current = { x: extent.originX, y: extent.originY };
+    setBoardFrame((prev) => {
+      if (
+        prev
+        && prev.originX === extent.originX
+        && prev.originY === extent.originY
+        && prev.width === extent.width
+        && prev.height === extent.height
+      ) {
+        return prev;
+      }
+      return {
+        originX: extent.originX,
+        originY: extent.originY,
+        width: extent.width,
+        height: extent.height,
+      };
+    });
+
+    const wantW = Math.max(1, Math.floor(extent.width * dpr));
+    const wantH = Math.max(1, Math.floor(extent.height * dpr));
+    if (canvas.width === wantW && canvas.height === wantH && shiftCssX === 0 && shiftCssY === 0) {
+      // 크기 그대로여도 변환이 풀려 있으면 기존 획이 화면 밖에 그려집니다.
+      applyBoardTransform();
+      return;
+    }
+
+    // 브라우저 캔버스 한도(가로·세로 16384, 면적 약 2.6억 픽셀)를 넘기면 그림이 사라지므로 여기서 멈춥니다.
+    if (wantW > 16384 || wantH > 16384 || wantW * wantH > 268_435_456) return;
+
+    const oldCssW = Number.parseFloat(canvas.style.width);
+    const oldCssH = Number.parseFloat(canvas.style.height);
+    const sameCss = oldCssW === extent.width && oldCssH === extent.height;
+
+    const prev = document.createElement('canvas');
+    prev.width = canvas.width;
+    prev.height = canvas.height;
+    const prevCtx = prev.getContext('2d');
+    if (prevCtx && canvas.width > 0 && canvas.height > 0) prevCtx.drawImage(canvas, 0, 0);
+
+    canvas.width = wantW;
+    canvas.height = wantH;
+    // 왼쪽·위 여백이 늘면 원점도 커집니다. 리렌더 전에 어긋나지 않게 위치까지 바로 맞춥니다.
+    canvas.style.position = 'absolute';
+    canvas.style.left = `${-extent.originX}px`;
+    canvas.style.top = `${-extent.originY}px`;
+    canvas.style.width = `${extent.width}px`;
+    canvas.style.height = `${extent.height}px`;
+
+    const ctx = canvas.getContext('2d', { alpha: true });
+    if (!ctx) return;
+    ctxRef.current = ctx;
+    // 좌표 0,0 이 처음 화면의 왼쪽 위에 오도록 원점만큼 밀어 그립니다.
+    ctx.setTransform(dpr, 0, 0, dpr, extent.originX * dpr, extent.originY * dpr);
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (prev.width > 0 && prev.height > 0) {
+      if (sameCss) {
+        // 배율만 바뀐 경우에는 같은 자리에 새 해상도로 맞춥니다.
+        ctx.drawImage(prev, 0, 0, wantW, wantH);
+      } else {
+        ctx.drawImage(prev, Math.round(shiftCssX * dpr), Math.round(shiftCssY * dpr));
+      }
+    }
+    ctx.restore();
+
+    revealExpandedFilesOnCanvas();
+    // 픽셀 크기가 바뀌면 이전 ImageData 히스토리는 쓸 수 없어 현재 화면만 기준으로 다시 둡니다.
+    initHistory();
+  };
+
+  /**
+   * 월드 사각형이 비트맵 안에 들어오게 그 방향으로 보드를 늘립니다.
+   * 조금 움직일 때마다 통째로 복사하지 않도록, 늘릴 때는 화면 한 장 단위로 붙입니다.
+   */
+  const growBoardToCover = (minX: number, minY: number, maxX: number, maxY: number) => {
+    const extent = boardExtentRef.current;
+    const area = canvasAreaRef.current;
+    if (!extent || !area) return;
+
+    const viewW = Math.max(1, area.clientWidth);
+    const viewH = Math.max(1, area.clientHeight);
+    let addL = Math.max(0, Math.ceil(-minX - extent.originX));
+    let addT = Math.max(0, Math.ceil(-minY - extent.originY));
+    let addR = Math.max(0, Math.ceil(maxX - (extent.width - extent.originX)));
+    let addB = Math.max(0, Math.ceil(maxY - (extent.height - extent.originY)));
+    if (addL === 0 && addT === 0 && addR === 0 && addB === 0) return;
+
+    if (addL > 0) addL = Math.max(addL, Math.ceil(viewW));
+    if (addR > 0) addR = Math.max(addR, Math.ceil(viewW));
+    if (addT > 0) addT = Math.max(addT, Math.ceil(viewH));
+    if (addB > 0) addB = Math.max(addB, Math.ceil(viewH));
+
+    const dpr = boardDeviceScale();
+    const fits = (l: number, t: number, r: number, b: number) => {
+      const dw = Math.floor((extent.width + l + r) * dpr);
+      const dh = Math.floor((extent.height + t + b) * dpr);
+      return dw > 0 && dh > 0 && dw <= 16384 && dh <= 16384 && dw * dh <= 268_435_456;
+    };
+    let guard = 0;
+    while (!fits(addL, addT, addR, addB) && guard < 24) {
+      if (addR >= addL && addR >= addT && addR >= addB && addR > 0) addR = Math.floor(addR / 2);
+      else if (addB >= addL && addB >= addT && addB > 0) addB = Math.floor(addB / 2);
+      else if (addL >= addT && addL > 0) addL = Math.floor(addL / 2);
+      else if (addT > 0) addT = Math.floor(addT / 2);
+      else break;
+      guard += 1;
+    }
+    if (!fits(addL, addT, addR, addB)) return;
+    if (addL === 0 && addT === 0 && addR === 0 && addB === 0) return;
+
+    boardExtentRef.current = {
+      originX: extent.originX + addL,
+      originY: extent.originY + addT,
+      width: extent.width + addL + addR,
+      height: extent.height + addT + addB,
+    };
+    // 왼쪽·위를 늘리면 기존 픽셀을 그만큼 오른쪽으로 옮겨야 그림 위치가 유지됩니다.
+    commitBoardBitmap(addL, addT);
+  };
+
+  /** 지금 보이는 화면과 그 바깥 한 화면이 보드 안에 있게 합니다. */
+  const ensureVisibleBoard = (panX: number, panY: number) => {
+    const area = canvasAreaRef.current;
+    const extent = boardExtentRef.current;
+    if (!area || !extent) return;
+    const viewW = area.clientWidth;
+    const viewH = area.clientHeight;
+    const z = zoomScaleRef.current || 1;
+    const left = (0 - panX) / z;
+    const top = (0 - panY) / z;
+    const right = (viewW - panX) / z;
+    const bottom = (viewH - panY) / z;
+    // 가장자리에 닿기 전에 한 화면씩 미리 붙여, 그 자리에서 바로 그릴 수 있게 합니다.
+    growBoardToCover(left - viewW, top - viewH, right + viewW, bottom + viewH);
+  };
+
+  /** 브라우저 한도 때문에 더 못 늘리면, 빈 곳으로 넘어가지 않게 화면만 보드 안에 붙입니다. */
+  const clampPanToBoard = (x: number, y: number) => {
+    const extent = boardExtentRef.current;
+    const area = canvasAreaRef.current;
+    if (!extent || !area) return { x, y };
+    const z = zoomScaleRef.current || 1;
+    const viewW = area.clientWidth;
+    const viewH = area.clientHeight;
+    const minX = viewW - z * (extent.width - extent.originX);
+    const maxX = extent.originX * z;
+    const minY = viewH - z * (extent.height - extent.originY);
+    const maxY = extent.originY * z;
+    return {
+      x: Math.min(maxX, Math.max(minX, x)),
+      y: Math.min(maxY, Math.max(minY, y)),
+    };
+  };
+
   const resizeCanvasIfNeeded = () => {
     const canvas = canvasRef.current;
     const area = canvasAreaRef.current;
@@ -1647,47 +2055,22 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     // getBoundingClientRect()는 transform: scale(회의방 확대)이 곱해진 크기라, 1440px 이상에서 캔버스가
     // 배율만큼 더 커져 버립니다 → 배율에 영향받지 않는 clientWidth/Height(레이아웃 px)를 씁니다.
     // 대신 확대된 화면에서도 선명하도록 픽셀 해상도(dpr)에만 배율을 곱합니다.
-    const dpr = (window.devicePixelRatio || 1) * getAppShellScale();
-    const nextWidth = Math.max(1, Math.floor(area.clientWidth));
-    const nextHeight = Math.max(1, Math.floor(area.clientHeight));
-
-    const wantW = Math.floor(nextWidth * dpr);
-    const wantH = Math.floor(nextHeight * dpr);
-
-    if (canvas.width === wantW && canvas.height === wantH) return;
-
-    // 리사이즈 시 기존 그림을 유지합니다.
-    const prev = document.createElement('canvas');
-    prev.width = canvas.width;
-    prev.height = canvas.height;
-    const prevCtx = prev.getContext('2d');
-    if (prevCtx) prevCtx.drawImage(canvas, 0, 0);
-
-    canvas.width = wantW;
-    canvas.height = wantH;
-    canvas.style.width = `${nextWidth}px`;
-    canvas.style.height = `${nextHeight}px`;
-
-    const ctx = canvas.getContext('2d', { alpha: true });
-    if (!ctx) return;
-    ctxRef.current = ctx;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.scale(dpr, dpr);
-
-    // 배경은 보드 영역(#fff)과 펼친 파일이 비치도록 투명하게 둡니다.
-    ctx.clearRect(0, 0, nextWidth, nextHeight);
-
-    // 기존 내용을 최대한 복원합니다.
-    if (prev.width > 0 && prev.height > 0) {
-      const prevCssW = prev.width / dpr;
-      const prevCssH = prev.height / dpr;
-      ctx.drawImage(prev, 0, 0, prev.width, prev.height, 0, 0, prevCssW, prevCssH);
+    const viewW = Math.max(1, Math.floor(area.clientWidth));
+    const viewH = Math.max(1, Math.floor(area.clientHeight));
+    // 레이아웃이 잡히기 전의 1px 측정으로 보드 크기가 고정되지 않게 합니다.
+    if (!boardExtentRef.current && viewW >= 80 && viewH >= 80) {
+      // 처음에는 보이는 화면과 사방 한 화면씩만 만들고, 이동하면 그 다음이 붙습니다.
+      boardExtentRef.current = {
+        originX: viewW,
+        originY: viewH,
+        width: viewW * 3,
+        height: viewH * 3,
+      };
     }
+    if (!boardExtentRef.current) return;
 
-    revealExpandedFilesOnCanvas();
-    // 픽셀 크기가 바뀌면 이전 ImageData 히스토리는 쓸 수 없어 현재 화면만 기준으로 다시 둡니다.
-    // (도형 직후 툴바 높이 변화로 리사이즈가 나면 실행취소가 통째로 사라지던 원인)
-    initHistory();
+    commitBoardBitmap(0, 0);
+    ensureVisibleBoard(panOffsetRef.current.x, panOffsetRef.current.y);
   };
 
   const captureCanvasState = (): ImageData | null => {
@@ -1695,6 +2078,8 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     const ctx = ctxRef.current ?? ensureContext();
     if (!canvas || !ctx || canvas.width === 0 || canvas.height === 0) return null;
     try {
+      // 여백을 포함한 큰 보드의 전체 스냅샷은 메모리를 너무 쓰므로 건너뜁니다. 실행취소는 이벤트 로그를 씁니다.
+      if (canvas.width * canvas.height > 8_000_000) return null;
       return ctx.getImageData(0, 0, canvas.width, canvas.height);
     } catch {
       // 오염된 캔버스·메모리 부족 등에서는 히스토리를 건너뜁니다.
@@ -1708,10 +2093,11 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     const ctx = ctxRef.current ?? ensureContext();
     if (!canvas || !ctx) return;
     const dpr = (window.devicePixelRatio || 1) * getAppShellScale();
+    const origin = boardOriginRef.current ?? { x: 0, y: 0 };
     for (const file of placedFilesRef.current) {
       if (!file.expanded) continue;
-      const x = Math.max(0, Math.floor(file.x * dpr));
-      const y = Math.max(0, Math.floor((file.y + FILE_CARD_HEADER_H) * dpr));
+      const x = Math.max(0, Math.floor((file.x + origin.x) * dpr));
+      const y = Math.max(0, Math.floor((file.y + origin.y + FILE_CARD_HEADER_H) * dpr));
       const w = Math.min(canvas.width - x, Math.floor(file.width * dpr));
       const h = Math.min(
         canvas.height - y,
@@ -1881,6 +2267,11 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     requestAnimationFrame(() => resizeCanvasIfNeeded());
   }, [replaySession]);
 
+  // 축소하면 보이는 월드가 넓어지므로, 그 범위까지 보드를 늘립니다.
+  useEffect(() => {
+    ensureVisibleBoard(panOffsetRef.current.x, panOffsetRef.current.y);
+  }, [zoomScale]);
+
   useEffect(() => {
     // actorId: 로그인한 사용자가 있으면 user.id를 사용하고, 없으면 브라우저 세션 ID를 사용합니다.
     let isMounted = true;
@@ -1912,10 +2303,10 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
   }, []);
 
   const formatBoardTitle = (title: string) => {
-    if (title.startsWith(GROUP_BOARD_TITLE_PREFIX)) {
-      return `${groupName || '그룹'} 캔버스`;
-    }
-    return title;
+    if (!title.startsWith(GROUP_BOARD_TITLE_PREFIX)) return title;
+    // 접두어 뒤에 ::이름이 있으면 그 이름을, 없으면 그룹 캔버스라고 보여 줍니다.
+    const named = title.slice(GROUP_BOARD_TITLE_PREFIX.length).split('::').slice(1).join('::').trim();
+    return named || `${groupName || '그룹'} 캔버스`;
   };
 
   const fetchGroupBoards = async (targetGroupId: string): Promise<Board[]> => {
@@ -1925,17 +2316,26 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       .eq('group_id', targetGroupId)
       .order('created_at', { ascending: false });
 
-    if (!groupColError && byGroupId?.length) {
-      return byGroupId as Board[];
+    // 그룹에 안 묶인 예전 보드(제목 접두어)도 녹화가 없어도 목록에 남깁니다.
+    const prefix = `${GROUP_BOARD_TITLE_PREFIX}${targetGroupId}`;
+    const [{ data: exactTitle }, { data: timedTitle }, { data: namedTitle }] = await Promise.all([
+      supabase.from('boards').select('id,title,created_at').eq('title', prefix).order('created_at', { ascending: false }),
+      supabase.from('boards').select('id,title,created_at').like('title', `${prefix}-%`).order('created_at', { ascending: false }),
+      supabase.from('boards').select('id,title,created_at').like('title', `${prefix}::%`).order('created_at', { ascending: false }),
+    ]);
+    const titled = [
+      ...((exactTitle as Board[] | null) ?? []),
+      ...((timedTitle as Board[] | null) ?? []),
+      ...((namedTitle as Board[] | null) ?? []),
+    ];
+
+    if (groupColError && /group_id/i.test(groupColError.message)) {
+      return dedupeBoardsById(titled);
     }
-
-    const { data: byTitle } = await supabase
-      .from('boards')
-      .select('id,title,created_at')
-      .eq('title', `${GROUP_BOARD_TITLE_PREFIX}${targetGroupId}`)
-      .order('created_at', { ascending: false });
-
-    return (byTitle as Board[] | null) ?? [];
+    return dedupeBoardsById([
+      ...((byGroupId as Board[] | null) ?? []),
+      ...titled,
+    ]);
   };
 
   const loadGroupBoards = async () => {
@@ -2041,11 +2441,38 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groupId, groupName]);
 
+  // 회의에서 쓴 보드는 녹화가 없어도 그룹 보드 목록에 남도록 소속을 채웁니다.
+  useEffect(() => {
+    if (!groupId || !boardId) return;
+    let stop = false;
+    void (async () => {
+      const { data, error } = await supabase
+        .from('boards')
+        .update({ group_id: groupId })
+        .eq('id', boardId)
+        .is('group_id', null)
+        .select('id');
+      if (stop || error || !data?.length) return;
+      void loadGroupBoards();
+    })();
+    return () => { stop = true; };
+    // loadGroupBoards 는 목록만 다시 읽고, 이 효과는 보드가 바뀔 때만 돕니다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groupId, boardId]);
+
+  useEffect(() => {
+    return () => {
+      void flushBoardWritesRef.current();
+    };
+  }, []);
+
   const createBoard = async () => {
     if (!canChangeBoard) {
       alert('보드 변경 권한이 없습니다.');
       return;
     }
+    // 이전 보드의 획이 DB에 들어가기 전에 보드를 바꾸면, 돌아왔을 때 그 내용이 없습니다.
+    await flushBoardWritesRef.current();
     const { data: userData } = await supabase.auth.getUser();
     if (!userData.user) {
       alert('보드를 만들려면 로그인이 필요합니다.\n메인에서 로그인한 뒤 캔버스로 다시 들어와 주세요.');
@@ -2061,7 +2488,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     if (error?.message?.includes('group_id') && isGroupCanvas && groupId) {
       ({ data, error } = await supabase
         .from('boards')
-        .insert({ title: `${GROUP_BOARD_TITLE_PREFIX}${groupId}-${Date.now()}` })
+        .insert({ title: `${GROUP_BOARD_TITLE_PREFIX}${groupId}::${title}` })
         .select('id,title,created_at')
         .single());
     }
@@ -2085,9 +2512,13 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       alert('보드 변경 권한이 없습니다.');
       return;
     }
-    setBoardId(id);
-    const picked = boards.find((b) => b.id === id);
-    announceBoardSelection(id, picked ? formatBoardTitle(picked.title) : boardTitle);
+    if (!id || id === boardIdRef.current) return;
+    void (async () => {
+      await flushBoardWritesRef.current();
+      setBoardId(id);
+      const picked = boards.find((b) => b.id === id);
+      announceBoardSelection(id, picked ? formatBoardTitle(picked.title) : boardTitle);
+    })();
   };
 
   const saveBoardTitle = async () => {
@@ -2121,6 +2552,8 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
   ) => {
     const ctx = ctxRef.current ?? ensureContext();
     if (!ctx) return;
+    // save 보다 먼저 걸어야, restore 가 원점 변환을 지우지 않습니다.
+    applyBoardTransform();
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -2145,6 +2578,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
   ) => {
     const ctx = ctxRef.current ?? ensureContext();
     if (!ctx) return;
+    applyBoardTransform();
     ctx.save();
     ctx.globalCompositeOperation = strokeTool === 'eraser' ? 'destination-out' : 'source-over';
     ctx.fillStyle = strokePaintColor(strokeColor, opacity, strokeTool);
@@ -2173,6 +2607,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     }
     const ctx = ctxRef.current ?? ensureContext();
     if (!ctx) return;
+    applyBoardTransform();
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -2205,11 +2640,14 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     const style = strokeStyleByIdRef.current.get(strokeId);
     if (!style) return false;
 
+    const applied = remoteStrokePointsRef.current.get(strokeId);
+
     // 반투명: 선분마다 그리지 않고 점만 모읍니다. (stroke.end 때 한 경로로 그림)
     if (isTranslucentPen(style.opacity, style.tool)) {
       const buf = translucentStrokePointsRef.current.get(strokeId) ?? [{ x: last.x, y: last.y }];
       for (const next of points) {
         buf.push({ x: next.x, y: next.y });
+        if (applied) applied.push({ x: next.x, y: next.y });
         last.x = next.x;
         last.y = next.y;
       }
@@ -2223,25 +2661,208 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       } else {
         applyStrokeSegment(last, next, style.tool, style.color, style.size, style.opacity, style.dash);
       }
+      if (applied) applied.push({ x: next.x, y: next.y });
       last.x = next.x;
       last.y = next.y;
     }
     return true;
   };
 
-  const flushRemotePendingStroke = (strokeId: string) => {
-    const pending = remotePendingAppendsRef.current.get(strokeId);
-    if (pending) {
-      remotePendingAppendsRef.current.delete(strokeId);
-      for (const points of pending) {
-        applyStrokeAppendPoints(strokeId, points);
+  const resetRemoteStrokeTracking = () => {
+    remoteLastPointByStrokeRef.current = new Map();
+    remotePendingAppendsRef.current = new Map();
+    remotePendingEndsRef.current = new Set();
+    remoteNextSeqRef.current = new Map();
+    remoteEndSeqRef.current = new Map();
+    remoteEndDeferredRef.current = new Set();
+    remoteStrokePointsRef.current = new Map();
+    strokeStyleByIdRef.current = new Map();
+    translucentStrokePointsRef.current = new Map();
+  };
+
+  const copyPoints = (points: Point[]) => points.map((pt) => ({ x: pt.x, y: pt.y }));
+
+  /** 다음 번호가 올 때까지 들고 있던 append를 순서대로 그립니다. */
+  const drainRemoteStroke = (strokeId: string) => {
+    if (!remoteLastPointByStrokeRef.current.has(strokeId)) return;
+    const bucket = remotePendingAppendsRef.current.get(strokeId);
+    if (bucket && bucket.length > 0) {
+      let next = remoteNextSeqRef.current.get(strokeId) ?? 1;
+      for (;;) {
+        const seqIdx = bucket.findIndex((item) => item.seq === next);
+        // 번호가 없는 예전 이벤트는, 같은 번호가 없을 때만 도착 순서로 붙입니다.
+        const idx = seqIdx >= 0 ? seqIdx : bucket.findIndex((item) => item.seq == null);
+        if (idx < 0) break;
+        const item = bucket.splice(idx, 1)[0];
+        applyStrokeAppendPoints(strokeId, item.points);
+        if (typeof item.seq === 'number') next = item.seq + 1;
+      }
+      remoteNextSeqRef.current.set(strokeId, next);
+      if (bucket.length === 0) remotePendingAppendsRef.current.delete(strokeId);
+    }
+    tryFinishRemoteStroke(strokeId);
+  };
+
+  const tryFinishRemoteStroke = (strokeId: string) => {
+    if (!remotePendingEndsRef.current.has(strokeId)) return;
+    if (!remoteLastPointByStrokeRef.current.has(strokeId)) return;
+    if (!remoteEndSeqRef.current.has(strokeId)) return;
+    const held = remotePendingAppendsRef.current.get(strokeId);
+    const lastSeq = remoteEndSeqRef.current.get(strokeId);
+    const next = remoteNextSeqRef.current.get(strokeId) ?? 1;
+    // 마지막 번호를 모르면, 들고 있는 점이 없을 때만 끝냅니다.
+    if (lastSeq == null) {
+      if (held && held.length > 0) return;
+    } else if (next <= lastSeq) {
+      return;
+    }
+    remotePendingEndsRef.current.delete(strokeId);
+    remoteEndSeqRef.current.delete(strokeId);
+    const deferred = remoteEndDeferredRef.current.delete(strokeId);
+    finalizeTranslucentStroke(strokeId);
+    remoteLastPointByStrokeRef.current.delete(strokeId);
+    strokeStyleByIdRef.current.delete(strokeId);
+    remoteNextSeqRef.current.delete(strokeId);
+    remoteStrokePointsRef.current.delete(strokeId);
+    remotePendingAppendsRef.current.delete(strokeId);
+    // 빈 칸을 채운 뒤에야 실행취소 스냅샷을 남깁니다. 다시 그리는 중에는 호출한 쪽이 쌓습니다.
+    if (deferred && !deferOverlayPaintRef.current && !isReplayingRef.current) commitHistory();
+  };
+
+  const queueRemoteAppend = (strokeId: string, points: Point[], seq: number | null) => {
+    if (points.length === 0) return;
+    const list = remotePendingAppendsRef.current.get(strokeId) ?? [];
+    list.push({ seq, points: copyPoints(points) });
+    remotePendingAppendsRef.current.set(strokeId, list);
+    drainRemoteStroke(strokeId);
+  };
+
+  /** end를 바로 끝낼 수 있으면 true. 빠진 append가 있으면 false를 돌려 실행취소를 미룹니다. */
+  const requestRemoteStrokeEnd = (strokeId: string, lastLiveSeq: number | undefined) => {
+    remoteEndSeqRef.current.set(strokeId, typeof lastLiveSeq === 'number' ? lastLiveSeq : null);
+    remotePendingEndsRef.current.add(strokeId);
+    drainRemoteStroke(strokeId);
+    const done = !remotePendingEndsRef.current.has(strokeId);
+    if (!done) remoteEndDeferredRef.current.add(strokeId);
+    return done;
+  };
+
+  /** 다시 그리기 직전에, 아직 저장이 안 끝난 획을 복사해 둡니다. */
+  const captureOpenStrokes = (): PreservedStroke[] => {
+    const snaps = new Map<string, PreservedStroke>();
+    const put = (strokeId: string, local: boolean) => {
+      if (snaps.has(strokeId)) return;
+      const style = strokeStyleByIdRef.current.get(strokeId) ?? null;
+      const points = local
+        ? (localStrokePointsRef.current ?? [])
+        : (remoteStrokePointsRef.current.get(strokeId) ?? []);
+      const endKnown = remoteEndSeqRef.current.has(strokeId);
+      snaps.set(strokeId, {
+        strokeId,
+        local,
+        style: style ? { ...style } : null,
+        points: copyPoints(points),
+        held: (remotePendingAppendsRef.current.get(strokeId) ?? []).map((item) => ({
+          seq: item.seq,
+          points: copyPoints(item.points),
+        })),
+        nextSeq: remoteNextSeqRef.current.get(strokeId) ?? 1,
+        endPending: remotePendingEndsRef.current.has(strokeId),
+        lastLiveSeq: endKnown ? (remoteEndSeqRef.current.get(strokeId) ?? null) : null,
+      });
+    };
+    if (drawingRef.current && localStrokeIdRef.current && localStrokePointsRef.current) {
+      put(localStrokeIdRef.current, true);
+    }
+    for (const strokeId of remoteStrokePointsRef.current.keys()) {
+      if (strokeId === localStrokeIdRef.current) continue;
+      put(strokeId, false);
+    }
+    for (const strokeId of remotePendingAppendsRef.current.keys()) {
+      if (strokeId === localStrokeIdRef.current) continue;
+      put(strokeId, false);
+    }
+    for (const strokeId of remotePendingEndsRef.current) {
+      if (strokeId === localStrokeIdRef.current) continue;
+      put(strokeId, false);
+    }
+    return [...snaps.values()];
+  };
+
+  /** 복사해 둔 꼬리와, 순서를 기다리던 append를 다시 그립니다. */
+  const requeuePreservedHeld = (snap: PreservedStroke) => {
+    const current = remoteNextSeqRef.current.get(snap.strokeId) ?? 1;
+    const next = Math.max(current, snap.nextSeq);
+    remoteNextSeqRef.current.set(snap.strokeId, next);
+    if (snap.endPending) {
+      remoteEndSeqRef.current.set(snap.strokeId, snap.lastLiveSeq);
+      remotePendingEndsRef.current.add(snap.strokeId);
+      remoteEndDeferredRef.current.add(snap.strokeId);
+    }
+    const pending = remotePendingAppendsRef.current.get(snap.strokeId) ?? [];
+    for (const item of snap.held) {
+      if (item.seq != null && item.seq < next) continue;
+      pending.push({ seq: item.seq, points: copyPoints(item.points) });
+    }
+    if (pending.length > 0) remotePendingAppendsRef.current.set(snap.strokeId, pending);
+    drainRemoteStroke(snap.strokeId);
+  };
+
+  const restorePreservedStrokes = (
+    snaps: PreservedStroke[],
+    events: BoardEventRow[],
+    undone: Set<string>,
+  ) => {
+    // 반투명 미리보기는 스냅샷 위에 다시 그리므로, 다른 획을 먼저 올린 뒤에 찍습니다.
+    let localTranslucent: { points: Point[]; style: StrokeStyleSnap } | null = null;
+    for (const snap of snaps) {
+      if (undone.has(snap.strokeId)) continue;
+      const dbCount = openStrokePointCount(events, snap.strokeId);
+      // DB에 끝까지 있으면 다시 칠하지 않습니다.
+      if (dbCount == null) continue;
+      const latestPoints = snap.local && localStrokePointsRef.current
+        ? copyPoints(localStrokePointsRef.current)
+        : snap.points;
+      const style = strokeStyleByIdRef.current.get(snap.strokeId) ?? snap.style;
+      const translucent = Boolean(style && isTranslucentPen(style.opacity, style.tool));
+
+      if (dbCount === 0 && style && latestPoints.length > 0) {
+        strokeStyleByIdRef.current.set(snap.strokeId, { ...style });
+        const start = { ...latestPoints[0] };
+        remoteLastPointByStrokeRef.current.set(snap.strokeId, { ...start });
+        remoteStrokePointsRef.current.set(snap.strokeId, [{ ...start }]);
+        remoteNextSeqRef.current.set(snap.strokeId, snap.nextSeq);
+        if (translucent) {
+          translucentStrokePointsRef.current.set(snap.strokeId, [{ ...start }]);
+        }
+        if (latestPoints.length > 1 && !(snap.local && translucent)) {
+          applyStrokeAppendPoints(snap.strokeId, latestPoints.slice(1));
+        }
+      } else if (
+        latestPoints.length > dbCount
+        && remoteLastPointByStrokeRef.current.has(snap.strokeId)
+        && !(snap.local && translucent)
+      ) {
+        applyStrokeAppendPoints(snap.strokeId, latestPoints.slice(dbCount));
+      }
+
+      requeuePreservedHeld(snap);
+
+      if (snap.local && translucent && style && latestPoints.length > 0) {
+        localTranslucent = { points: latestPoints, style };
       }
     }
-    if (remotePendingEndsRef.current.has(strokeId)) {
-      remotePendingEndsRef.current.delete(strokeId);
-      finalizeTranslucentStroke(strokeId);
-      remoteLastPointByStrokeRef.current.delete(strokeId);
-      strokeStyleByIdRef.current.delete(strokeId);
+    if (localTranslucent) {
+      takeSnapshot();
+      liveStrokePointsRef.current = copyPoints(localTranslucent.points);
+      applyStrokePath(
+        localTranslucent.points,
+        localTranslucent.style.tool,
+        localTranslucent.style.color,
+        localTranslucent.style.size,
+        localTranslucent.style.opacity,
+        localTranslucent.style.dash,
+      );
     }
   };
 
@@ -2451,7 +3072,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
 
   const replacePlacedImages = (next: PlacedImage[]) => {
     placedImagesRef.current = next;
-    setPlacedImages(next);
+    if (!deferOverlayPaintRef.current) setPlacedImages(next);
   };
 
   const upsertPlacedImage = (img: PlacedImage) => {
@@ -2528,7 +3149,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
 
   const replacePlacedFiles = (next: PlacedFile[]) => {
     placedFilesRef.current = next;
-    setPlacedFiles(next);
+    if (!deferOverlayPaintRef.current) setPlacedFiles(next);
   };
 
   const upsertPlacedFile = (item: PlacedFile) => {
@@ -2620,7 +3241,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
 
   const replacePlacedShapes = (next: PlacedShape[]) => {
     placedShapesRef.current = next;
-    setPlacedShapes(next);
+    if (!deferOverlayPaintRef.current) setPlacedShapes(next);
   };
 
   const upsertPlacedShape = (item: PlacedShape) => {
@@ -2670,7 +3291,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
 
   const replacePlacedTexts = (next: PlacedText[]) => {
     placedTextsRef.current = next;
-    setPlacedTexts(next);
+    if (!deferOverlayPaintRef.current) setPlacedTexts(next);
   };
 
   const upsertPlacedText = (item: PlacedText) => {
@@ -2719,7 +3340,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
 
   const replacePlacedStickies = (next: PlacedSticky[]) => {
     placedStickiesRef.current = next;
-    setPlacedStickies(next);
+    if (!deferOverlayPaintRef.current) setPlacedStickies(next);
   };
 
   const upsertPlacedSticky = (item: PlacedSticky) => {
@@ -2770,10 +3391,11 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     setEyedropperActive(true);
   };
 
-  /** 메모장 종이색 — 선택 중이면 즉시 바꾸고, 이후 addStickyNote에도 씁니다. */
+  /** 메모장 종이색 — 작성 중이거나 선택 중이면 즉시 바꾸고, 이후 추가에도 씁니다. */
   const setStickyPaperColor = (nextColor: string) => {
     const colorValue = nextColor.trim() || STICKY_PAPER;
     stickyPaperColorRef.current = colorValue;
+    setStickyDraft((prev) => (prev ? { ...prev, color: colorValue } : prev));
     const selectedId = selectedStickyIdRef.current;
     if (!selectedId) return;
     const prev = placedStickiesRef.current.find((x) => x.id === selectedId);
@@ -2801,28 +3423,71 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
   };
   removePlacedStickyRef.current = removePlacedSticky;
 
-  /** 메모장 클릭 배치 모드를 끕니다. */
+  /** 메모 작성 창을 닫습니다. 보드에는 아무것도 붙이지 않습니다. */
   const cancelStickyPlace = () => {
     stickyPlaceModeRef.current = false;
     setStickyPlaceModeState(false);
+    setStickyDraft(null);
   };
 
   /**
-   * 메모장 도구: 바로 붙이지 않고, 화면을 한 번 더 클릭하면 그 위치에 붙입니다.
+   * 메모장 도구: 보드에 바로 붙이지 않고 작성 창만 띄웁니다.
    * 이미지/파일 도구가 남아 있으면 다음 클릭에 파일창이 뜨므로 hand로 되돌립니다.
    * (하단 UI의 stamp 선택은 부모가 유지 — onToolChange 알림은 건너뜁니다.)
    */
   const addStickyNote = () => {
-    if (tool === 'image' || tool === 'file') {
+    if (tool !== 'hand') {
       skipToolChangeNotifyRef.current = true;
       setTool('hand');
     }
-    stickyPlaceModeRef.current = true;
-    setStickyPlaceModeState(true);
+    stickyPlaceModeRef.current = false;
+    setStickyPlaceModeState(false);
+    setStickyDraft((prev) => prev ?? {
+      text: '',
+      color: stickyPaperColorRef.current || STICKY_PAPER,
+      ...stickyViewCenter(),
+      width: DEFAULT_STICKY_W,
+      height: DEFAULT_STICKY_H,
+    });
   };
 
-  /** 클릭한 보드 좌표에 메모장을 붙입니다. 도구가 바뀌기 전까지 연속 배치를 위해 모드는 유지합니다. */
-  const placeStickyAt = (p: Point) => {
+  /** 메모를 처음 열 때만 화면 가운데에 둡니다. 이후 위치는 사용자가 옮긴 값을 씁니다. */
+  const stickyViewCenter = () => {
+    const area = canvasAreaRef.current;
+    const zoom = zoomScaleRef.current || 1;
+    const pan = panOffsetRef.current;
+    if (!area) return { x: 48, y: 48 };
+    return {
+      x: (area.clientWidth / 2 - pan.x) / zoom - DEFAULT_STICKY_W / 2,
+      y: (area.clientHeight / 2 - pan.y) / zoom - DEFAULT_STICKY_H / 2,
+    };
+  };
+
+  /**
+   * 고정을 끕니다. 보드는 떼지만 글과 자리는 그대로 작성 창에 남깁니다.
+   * 연 사람만 끌 수 있습니다.
+   */
+  const unpinSticky = (item: PlacedSticky) => {
+    if (item.authorId && item.authorId !== actorIdRef.current) return;
+    // 붙이는 클릭이 방금 생긴 고정 버튼까지 닿으면 바로 떨어집니다.
+    if (performance.now() - stickyPinAtRef.current < 400) return;
+    removePlacedSticky(item.id);
+    setStickyDraft({
+      text: item.text,
+      color: item.color || STICKY_PAPER,
+      x: item.x,
+      y: item.y,
+      width: item.width,
+      height: item.height,
+    });
+  };
+
+  /** 작성 창을 지금 놓인 자리 그대로 보드에 붙입니다. 연 사람만 나중에 고칠 수 있습니다. */
+  const placeStickyFromDraft = () => {
+    const draft = stickyDraftRef.current;
+    if (!draft) return;
+    stickyPinAtRef.current = performance.now();
+    stickyDraftDragRef.current = null;
     setShowLibrary(false);
     setPendingStampKind(null);
     pendingStampRef.current = null;
@@ -2831,21 +3496,18 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     selectPlacedFile(null);
     const note: PlacedSticky = {
       id: crypto.randomUUID(),
-      x: Math.max(0, p.x - DEFAULT_STICKY_W / 2),
-      y: Math.max(0, p.y - DEFAULT_STICKY_H / 2),
-      width: DEFAULT_STICKY_W,
-      height: DEFAULT_STICKY_H,
-      color: stickyPaperColorRef.current || STICKY_PAPER,
-      text: '',
+      x: draft.x,
+      y: draft.y,
+      width: draft.width || DEFAULT_STICKY_W,
+      height: draft.height || DEFAULT_STICKY_H,
+      color: draft.color || stickyPaperColorRef.current || STICKY_PAPER,
+      text: draft.text,
       drawing: '',
+      authorId: actorIdRef.current,
     };
     upsertPlacedSticky(note);
     selectPlacedSticky(note.id);
-    setStickyEditMode('text');
-    // 메모 도구가 선택된 동안은 배치 모드를 유지해, 색을 바꾼 뒤에도 빈 화면 클릭으로 계속 붙입니다.
-    // (다른 도구를 고르면 cancelStickyPlace / pickTool 에서 꺼집니다.)
-    stickyPlaceModeRef.current = true;
-    setStickyPlaceModeState(true);
+    setStickyDraft(null);
     void insertEvent('sticky.add', {
       id: note.id,
       x: note.x,
@@ -2855,6 +3517,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       color: note.color,
       text: note.text,
       drawing: note.drawing,
+      authorId: note.authorId,
     } satisfies StickyAddPayload);
     commitHistory();
   };
@@ -2873,7 +3536,10 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       nextPayload = { ...p, liveSeq: seq } satisfies StrokeAppendPayload;
     } else if (type === 'stroke.end') {
       const p = payload as StrokeEndPayload;
+      const lastLiveSeq = strokeLiveSeqByIdRef.current.get(p.strokeId) ?? 0;
       strokeLiveSeqByIdRef.current.delete(p.strokeId);
+      // 받는 쪽이 빠진 번호를 끝까지 기다릴 수 있게 마지막 번호를 같이 보냅니다.
+      nextPayload = { ...p, lastLiveSeq };
     }
 
     // 회의방: LiveKit으로 먼저 뿌려 동시 필기 체감을 DB RTT에서 분리합니다.
@@ -2892,7 +3558,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
         payload: nextPayload,
       };
       void localParticipant.publishData(encodeMeetingStrokeMessage(msg), {
-        // append는 손실보다 지연이 치명적이라 unreliable, begin/end는 신뢰 전송
+        // append는 빠르게 보내 순서가 바뀌거나 빠질 수 있습니다. 받는 쪽이 liveSeq로 맞추고, 빈 칸은 DB가 채웁니다.
         reliable: type !== 'stroke.append',
         topic: MEETING_BOARD_STROKE_TOPIC,
       });
@@ -2923,6 +3589,17 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       chunkTimerRef.current = null;
       await flushChunk();
     }, 40);
+  };
+
+  // 지금 보드에 아직 안 들어간 획을 먼저 저장합니다. 보드 id가 바뀐 뒤에 호출하면 새 보드로 들어갑니다.
+  flushBoardWritesRef.current = async () => {
+    if (chunkTimerRef.current != null) {
+      window.clearTimeout(chunkTimerRef.current);
+      chunkTimerRef.current = null;
+    }
+    await flushChunk();
+    await strokeWriteChainRef.current;
+    await Promise.all([...pendingInsertsRef.current]);
   };
 
   const stopReplay = () => {
@@ -3040,9 +3717,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     });
 
     clearAllLocal();
-    remoteLastPointByStrokeRef.current = new Map();
-    strokeStyleByIdRef.current = new Map();
-    translucentStrokePointsRef.current = new Map();
+    resetRemoteStrokeTracking();
     return true;
   };
 
@@ -3054,9 +3729,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     const clamped = Math.max(0, Math.min(events.length, Math.floor(index)));
 
     clearAllLocal();
-    remoteLastPointByStrokeRef.current = new Map();
-    strokeStyleByIdRef.current = new Map();
-    translucentStrokePointsRef.current = new Map();
+    resetRemoteStrokeTracking();
     liveStrokePointsRef.current = null;
 
     for (let k = 0; k < clamped; k += 1) {
@@ -3129,7 +3802,6 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     replaySpeedRef.current = replaySpeed;
     if (!isReplayingRef.current) return;
     armReplayClock(getReplayVirtualMs());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [replaySpeed]);
 
   useEffect(() => {
@@ -3140,7 +3812,6 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     replayAdjustedMsRef.current = buildAdjustedMs(replayEventsRef.current);
     const atMs = replayAdjustedMsRef.current[Math.min(idx, replayAdjustedMsRef.current.length - 1)] ?? 0;
     armReplayClock(atMs);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [compressGaps, maxGapMs]);
 
   // Supabase에 저장된 보드 이벤트를 읽어서 캔버스에 다시 그리는 함수입니다.
@@ -3150,15 +3821,15 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     // 이 호출 이후 다른 보드 로딩이 시작되면 이번 결과는 버립니다.
     const loadSeq = ++boardLoadSeqRef.current;
     const isStale = () => loadSeq !== boardLoadSeqRef.current;
+    // 타임랩스 재생 중 화면은 저장본이라, 그 위에 회의 중 획을 다시 칠하지 않습니다.
+    const skipPreserve = isReplayingRef.current || replayEventsRef.current.length > 0;
+    // 방금 그린 획의 저장이 끝나기 전에 조회하면, 이전 보드로 돌아왔을 때 그 내용이 빠집니다.
+    // 여기서는 새 점으로 나누지 않고, 이미 큐에 들어간 저장만 기다립니다.
+    await strokeWriteChainRef.current;
+    await Promise.all([...pendingInsertsRef.current]);
+    if (isStale()) return;
     clearReplaySession();
     setIsLoadingBoard(true);
-    clearAllLocal();
-    remoteLastPointByStrokeRef.current = new Map();
-    remotePendingAppendsRef.current = new Map();
-    remotePendingEndsRef.current = new Set();
-    strokeStyleByIdRef.current = new Map();
-    translucentStrokePointsRef.current = new Map();
-    liveStrokePointsRef.current = null;
 
     const { data, error } = await supabase
       .from('board_events')
@@ -3174,7 +3845,9 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       return;
     }
     // 실행취소된 동작은 여기서 빼고 그려, 모든 참가자·새로고침 화면이 같게 합니다.
-    const events = filterUndoneEvents((data ?? []) as BoardEventRow[]);
+    const rawEvents = (data ?? []) as BoardEventRow[];
+    const undoneStrokeIds = collectUndoneStrokeIds(rawEvents);
+    const events = filterUndoneEvents(rawEvents);
     const transforms = new Map<string, ImageTransformPayload>();
     const textTransforms = new Map<string, TextTransformPayload>();
     const shapeTransforms = new Map<string, ShapeTransformPayload>();
@@ -3234,6 +3907,35 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     }
 
     resetHistory();
+    // 여백 캔버스가 잡히기 전에 그리면 획이 화면 밖 모서리에 붙고, 보이는 곳은 비어 있습니다.
+    resizeCanvasIfNeeded();
+    applyBoardTransform();
+
+    // 보이는 캔버스를 비우지 않고 옆 버퍼에 다시 그린 뒤 한 번에 붙입니다.
+    // 실행취소마다 화면 전체가 비었다가 돌아오지 않게 합니다.
+    const liveCanvas = canvasRef.current;
+    let buffer: HTMLCanvasElement | null = null;
+    if (liveCanvas && liveCanvas.width > 0 && liveCanvas.height > 0) {
+      const next = document.createElement('canvas');
+      next.width = liveCanvas.width;
+      next.height = liveCanvas.height;
+      const nextCtx = next.getContext('2d', { alpha: true });
+      if (nextCtx) {
+        buffer = next;
+        canvasRef.current = buffer;
+        ctxRef.current = nextCtx;
+        applyBoardTransform();
+      }
+    }
+    const paintGen = ++overlayPaintGenRef.current;
+    deferOverlayPaintRef.current = true;
+
+    try {
+    // 아직 DB에 없는 진행 중 획은 비우기 전에 복사해 두고, 다 그린 뒤 꼬리만 다시 칠합니다.
+    const preservedStrokes = skipPreserve || isStale() ? [] : captureOpenStrokes();
+    resetRemoteStrokeTracking();
+    if (skipPreserve) liveStrokePointsRef.current = null;
+    clearAllLocal();
     for (const ev of events) {
       // 이미지 등은 비동기로 그려지므로, 그리는 도중 보드가 바뀌면 남은 이벤트를 멈춥니다.
       if (isStale()) return;
@@ -3327,17 +4029,55 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
           height: t?.height ?? p.height,
           text: u?.text ?? p.text,
           drawing: u?.drawing ?? p.drawing,
+          authorId: p.authorId,
         };
         await applyEvent({ ...ev, payload: folded });
         if (isHistoryCommitEvent(ev.type)) commitHistory();
         continue;
       }
-      await applyEvent(ev);
-      if (isHistoryCommitEvent(ev.type)) commitHistory();
+      const commit = await applyEvent(ev);
+      if (commit !== false && isHistoryCommitEvent(ev.type)) commitHistory();
     }
-    if (isStale()) return;
-    revealExpandedFilesOnCanvas();
-    if (historyRef.current.length === 0) initHistory();
+    if (!isStale() && preservedStrokes.length > 0) {
+      restorePreservedStrokes(preservedStrokes, events, undoneStrokeIds);
+    }
+    if (!isStale()) {
+      revealExpandedFilesOnCanvas();
+      if (historyRef.current.length === 0) initHistory();
+    }
+    } finally {
+      // 다시 그리던 버퍼가 아직 이 호출 것이면 보이는 캔버스로 되돌립니다.
+      const stillMine = paintGen === overlayPaintGenRef.current;
+      if (buffer && liveCanvas && canvasRef.current === buffer) {
+        canvasRef.current = liveCanvas;
+        const liveCtx = liveCanvas.getContext('2d', { alpha: true });
+        if (liveCtx && stillMine && !isStale()) {
+          liveCtx.setTransform(1, 0, 0, 1, 0, 0);
+          liveCtx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+          liveCtx.drawImage(buffer, 0, 0);
+          ctxRef.current = liveCtx;
+          applyBoardTransform();
+        } else if (liveCtx) {
+          ctxRef.current = liveCtx;
+          applyBoardTransform();
+        }
+      }
+      if (stillMine) {
+        deferOverlayPaintRef.current = false;
+        if (!isStale()) {
+          setPlacedImages(placedImagesRef.current);
+          setPlacedFiles(placedFilesRef.current);
+          setPlacedTexts(placedTextsRef.current);
+          setPlacedShapes(placedShapesRef.current);
+          setPlacedStickies(placedStickiesRef.current);
+          setSelectedImageId(selectedImageIdRef.current);
+          setSelectedFileId(selectedFileIdRef.current);
+          setSelectedTextId(selectedTextIdRef.current);
+          setSelectedShapeId(selectedShapeIdRef.current);
+          setSelectedStickyId(selectedStickyIdRef.current);
+        }
+      }
+    }
   };
 
   useEffect(() => {
@@ -3357,6 +4097,9 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       lastSavedTitleRef.current[boardId] = title;
     }
     if (!initialTimelapseSaveId) {
+      // 다른 보드를 보다가 돌아와도 그 보드의 원래 위치가 보이게 화면 이동만 되돌립니다.
+      panOffsetRef.current = { x: 0, y: 0 };
+      setPanOffset({ x: 0, y: 0 });
       loadAndRenderBoard(boardId);
     }
 
@@ -3387,7 +4130,8 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
             }
           }
 
-          void applyEvent(row).then(() => {
+          void applyEvent(row).then((commit) => {
+            if (commit === false) return;
             if (isHistoryCommitEvent(row.type)) commitHistory();
           });
         },
@@ -3430,22 +4174,23 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [boardId, initialBoardId, initialTimelapseSaveId, autoPlayTimelapse]);
 
-  const applyEvent = async (ev: BoardEventRow) => {
+  const applyEvent = async (ev: BoardEventRow): Promise<boolean | void> => {
     if (ev.type === 'board.clear') {
       clearAllLocal();
-      remoteLastPointByStrokeRef.current = new Map();
-      remotePendingAppendsRef.current = new Map();
-      remotePendingEndsRef.current = new Set();
-      strokeStyleByIdRef.current = new Map();
-      translucentStrokePointsRef.current = new Map();
+      resetRemoteStrokeTracking();
       strokeLiveSeqByIdRef.current = new Map();
       appliedLiveStrokeKeysRef.current = new Set();
+      // 지운 뒤에도 펜을 누르고 있으면, 그 점부터 다시 따라갑니다.
+      localStrokePointsRef.current = drawingRef.current && lastPointRef.current
+        ? [{ ...lastPointRef.current }]
+        : null;
       return;
     }
 
     if (ev.type === 'region.erase') {
       const p = ev.payload as RegionErasePayload;
       if (typeof p?.x === 'number' && typeof p?.y === 'number' && typeof p?.width === 'number' && typeof p?.height === 'number') {
+        applyBoardTransform();
         applyRegionEraseLocal({ x: p.x, y: p.y, width: p.width, height: p.height });
       }
       return;
@@ -3454,6 +4199,8 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     if (ev.type === 'stroke.begin') {
       const p = ev.payload as StrokeBeginPayload;
       remoteLastPointByStrokeRef.current.set(p.strokeId, { x: p.point.x, y: p.point.y });
+      remoteStrokePointsRef.current.set(p.strokeId, [{ x: p.point.x, y: p.point.y }]);
+      if (!remoteNextSeqRef.current.has(p.strokeId)) remoteNextSeqRef.current.set(p.strokeId, 1);
       const opacity = typeof p.opacity === 'number' ? p.opacity : 1;
       strokeStyleByIdRef.current.set(p.strokeId, {
         tool: p.tool,
@@ -3466,31 +4213,22 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       if (isTranslucentPen(opacity, p.tool)) {
         translucentStrokePointsRef.current.set(p.strokeId, [{ x: p.point.x, y: p.point.y }]);
       }
-      flushRemotePendingStroke(p.strokeId);
+      drainRemoteStroke(p.strokeId);
       return;
     }
 
     if (ev.type === 'stroke.append') {
       const p = ev.payload as StrokeAppendPayload;
-      if (!remoteLastPointByStrokeRef.current.has(p.strokeId)) {
-        const list = remotePendingAppendsRef.current.get(p.strokeId) ?? [];
-        list.push(p.points);
-        remotePendingAppendsRef.current.set(p.strokeId, list);
-        return;
-      }
-      applyStrokeAppendPoints(p.strokeId, p.points);
+      // 번호가 비면 도착 순서로, 있으면 다음 번호가 될 때까지 들고 있습니다.
+      const seq = typeof p.liveSeq === 'number' ? p.liveSeq : null;
+      queueRemoteAppend(p.strokeId, p.points, seq);
       return;
     }
 
     if (ev.type === 'stroke.end') {
       const p = ev.payload as StrokeEndPayload;
-      if (!remoteLastPointByStrokeRef.current.has(p.strokeId)) {
-        remotePendingEndsRef.current.add(p.strokeId);
-        return;
-      }
-      finalizeTranslucentStroke(p.strokeId);
-      remoteLastPointByStrokeRef.current.delete(p.strokeId);
-      strokeStyleByIdRef.current.delete(p.strokeId);
+      const done = requestRemoteStrokeEnd(p.strokeId, p.lastLiveSeq);
+      if (!done) return false;
       return;
     }
 
@@ -3498,6 +4236,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       const p = ev.payload as ShapeAddPayload;
       const ctx = ctxRef.current ?? ensureContext();
       if (!ctx) return;
+      applyBoardTransform();
       drawShapeTool(ctx, p.tool, p.from, p.to, {
         strokeStyle: colorWithOpacity(p.color, typeof p.strokeOpacity === 'number' ? p.strokeOpacity : 1),
         lineWidth: p.size,
@@ -3728,6 +4467,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
         color: p.color || STICKY_PAPER,
         text: p.text ?? '',
         drawing: p.drawing ?? '',
+        authorId: p.authorId,
       });
       return;
     }
@@ -3804,7 +4544,8 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
         payload: msg.payload,
       };
 
-      void applyEvent(row).then(() => {
+      void applyEvent(row).then((commit) => {
+        if (commit === false) return;
         if (isHistoryCommitEvent(row.type)) commitHistory();
       });
     };
@@ -3822,9 +4563,10 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
+    const origin = boardOriginRef.current ?? { x: 0, y: 0 };
     return {
-      x: ((e.clientX - rect.left) / rect.width) * canvas.clientWidth,
-      y: ((e.clientY - rect.top) / rect.height) * canvas.clientHeight,
+      x: ((e.clientX - rect.left) / rect.width) * canvas.clientWidth - origin.x,
+      y: ((e.clientY - rect.top) / rect.height) * canvas.clientHeight - origin.y,
     };
   };
 
@@ -4145,12 +4887,6 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       return;
     }
 
-    // 메모장 배치: 도구 선택 후 화면을 한 번 더 클릭한 위치에 붙입니다.
-    if (stickyPlaceModeRef.current) {
-      placeStickyAt(p);
-      return;
-    }
-
     // 영역 지우기: 네모 드래그 시작 (자유 지우개 획 대신)
     if (areaEraseModeRef.current && activeTool === 'eraser') {
       areaEraseDragRef.current = { start: p };
@@ -4170,8 +4906,9 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       setEyedropperActive(false);
       if (canvas && ctx && cb) {
         const dpr = (window.devicePixelRatio || 1) * getAppShellScale();
-        const x = Math.min(canvas.width - 1, Math.max(0, Math.floor(p.x * dpr)));
-        const y = Math.min(canvas.height - 1, Math.max(0, Math.floor(p.y * dpr)));
+        const origin = boardOriginRef.current ?? { x: 0, y: 0 };
+        const x = Math.min(canvas.width - 1, Math.max(0, Math.floor((p.x + origin.x) * dpr)));
+        const y = Math.min(canvas.height - 1, Math.max(0, Math.floor((p.y + origin.y) * dpr)));
         try {
           const [r, g, b] = ctx.getImageData(x, y, 1, 1).data;
           const hex = `#${[r, g, b].map((n) => n.toString(16).padStart(2, '0')).join('')}`;
@@ -4317,6 +5054,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     strokeStartPointRef.current = p;
     localStrokeIdRef.current = crypto.randomUUID();
     pendingChunkRef.current = [];
+    localStrokePointsRef.current = [{ x: p.x, y: p.y }];
 
     const strokeTool: StrokeTool = activeTool === 'eraser' ? 'eraser' : 'pen';
     const strokeOpacity = strokeTool === 'eraser' ? 1 : penOpacity;
@@ -4367,7 +5105,15 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       const dx = (e.clientX - panAnchorRef.current.x) / uiScale;
       const dy = (e.clientY - panAnchorRef.current.y) / uiScale;
       panAnchorRef.current = { x: e.clientX, y: e.clientY };
-      setPanOffset((prev) => ({ x: prev.x + dx, y: prev.y + dy }));
+      // 끝에서 막지 않고 그 방향으로 보드를 늘립니다. 브라우저가 더 못 담는 크기에서만 화면을 붙입니다.
+      const grown = {
+        x: panOffsetRef.current.x + dx,
+        y: panOffsetRef.current.y + dy,
+      };
+      ensureVisibleBoard(grown.x, grown.y);
+      const next = clampPanToBoard(grown.x, grown.y);
+      panOffsetRef.current = next;
+      setPanOffset(next);
       return;
     }
 
@@ -4464,6 +5210,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       if (!ctx || !p) return;
       lastPointRef.current = p;
       restoreSnapshot();
+      applyBoardTransform();
       drawShapeTool(ctx, activeTool, shapeStartRef.current, p, getShapeDrawStyle(), true);
       return;
     }
@@ -4479,12 +5226,22 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     const strokeTool: StrokeTool = activeTool === 'eraser' ? 'eraser' : 'pen';
     const strokeOpacity = strokeTool === 'eraser' ? 1 : penOpacity;
     const strokeDash = strokeTool === 'eraser' ? 'solid' : penDash;
+    localStrokePointsRef.current?.push({ x: p.x, y: p.y });
 
     // 반투명: 스냅샷 복구 후 전체 경로를 다시 그려 동그란 겹침을 제거합니다.
     if (liveStrokePointsRef.current) {
       liveStrokePointsRef.current.push({ x: p.x, y: p.y });
+      pendingChunkRef.current.push(p);
+      scheduleChunkFlush();
+      lastPointRef.current = p;
+      // 보드를 다시 그리는 중에는 옛 스냅샷으로 화면을 덮지 않습니다. 끝나면 경로를 한 번 올립니다.
+      if (deferOverlayPaintRef.current) return;
       restoreSnapshot();
       applyStrokePath(liveStrokePointsRef.current, strokeTool, color, size, strokeOpacity, strokeDash);
+      return;
+    }
+
+    if (deferOverlayPaintRef.current) {
       pendingChunkRef.current.push(p);
       scheduleChunkFlush();
       lastPointRef.current = p;
@@ -4580,6 +5337,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
       const end = lastPointRef.current ?? from;
       if (ctx) {
         restoreSnapshot();
+        applyBoardTransform();
         drawShapeTool(ctx, activeTool, from, end, getShapeDrawStyle(), false);
       }
       const id = crypto.randomUUID();
@@ -4625,6 +5383,7 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
     if (!drawingRef.current) return;
     drawingRef.current = false;
     lastPointRef.current = null;
+    localStrokePointsRef.current = null;
     const sid = localStrokeIdRef.current;
     const startPoint = strokeStartPointRef.current;
     strokeStartPointRef.current = null;
@@ -4688,6 +5447,8 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
   useImperativeHandle(ref, () => ({
     clearBoard: () => clearAllRef.current(),
     getCanvasElement: () => canvasRef.current,
+    flushBoardWrites: () => flushBoardWritesRef.current(),
+    getBoardTitle: () => boardTitleRef.current.trim(),
     pickTool,
     toggleLibrary: () => setShowLibrary((v) => !v),
     addStickyNote,
@@ -4947,6 +5708,22 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
             transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoomScale})`,
             transformOrigin: '0 0',
           }}
+          onPointerDown={(e) => {
+            // 손 도구에서 캔버스는 메모에 클릭을 넘기므로, 빈 곳 화면 이동은 여기서 받습니다.
+            if (e.target !== e.currentTarget) return;
+            if (activeTool !== 'hand' && !spacePressed) return;
+            if (selectedTextIdRef.current) selectPlacedText(null);
+            if (selectedShapeIdRef.current) selectPlacedShape(null);
+            if (selectedImageIdRef.current) selectPlacedImage(null);
+            if (selectedFileIdRef.current) selectPlacedFile(null);
+            if (selectedStickyIdRef.current) selectPlacedSticky(null);
+            panningRef.current = true;
+            panAnchorRef.current = { x: e.clientX, y: e.clientY };
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
         >
           {placedFiles.filter((item) => item.expanded).map((item) => (
             <div
@@ -4962,8 +5739,8 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
                 pointerEvents: drawThroughFile ? 'none' : 'auto',
               }}
             >
-              <BoardFilePreview
-                url={chatFileUrl(item.path)}
+              <SignedBoardFilePreview
+                path={item.path}
                 name={displayFileName(item.name)}
                 mime={item.mime}
                 interactive={!drawThroughFile}
@@ -4979,16 +5756,24 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
             onPointerCancel={handlePointerUp}
             style={{
               display: 'block',
-              position: 'relative',
+              position: boardFrame ? 'absolute' : 'relative',
+              left: boardFrame ? -boardFrame.originX : undefined,
+              top: boardFrame ? -boardFrame.originY : undefined,
+              width: boardFrame ? boardFrame.width : undefined,
+              height: boardFrame ? boardFrame.height : undefined,
+              // 전역 reset이 canvas { max-width:100% }라, 화면보다 넓은 보드는 다시 줄어든 뒤
+              // 왼쪽 여백만큼 밀려 화면 밖으로 나가 펜이 안 보입니다.
+              maxWidth: 'none',
+              maxHeight: 'none',
               zIndex: 2,
+              // 손 도구일 때만 메모를 고르게 통과시킵니다. 펜 획은 이 캔버스에 남아 메모 위에 보입니다.
+              pointerEvents: activeTool === 'hand' ? 'none' : 'auto',
               background: 'transparent',
               touchAction: 'none',
               outline: 'none',
               cursor: eyedropperActive
                 ? 'crosshair'
-                : stickyPlaceMode
-                  ? 'copy'
-                  : areaEraseMode
+                : areaEraseMode
                     ? 'crosshair'
                     : activeTool === 'hand'
                       ? 'grab'
@@ -5409,8 +6194,8 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
               key={item.id}
               note={item}
               selected={item.id === selectedStickyId}
-              editMode={item.id === selectedStickyId ? stickyEditMode : 'text'}
-              penColor={stickyPenColor}
+              // 연 사람이 기록된 메모는 그 사람만 글을 고칩니다. 예전 메모는 그대로 둡니다.
+              canEdit={!item.authorId || item.authorId === actorId}
               // 지우개·영역 지우기일 때 메모 위를 통과해 네모 드래그
               passThrough={drawThroughMedia}
               onSelect={() => {
@@ -5419,29 +6204,19 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
                 selectPlacedFile(null);
                 selectPlacedSticky(item.id);
               }}
-              onEditMode={setStickyEditMode}
-              onPenColor={setStickyPenColor}
               onTextChange={(text) => {
+                if (item.authorId && item.authorId !== actorIdRef.current) return;
                 const next = { ...item, text };
                 upsertPlacedSticky(next);
                 scheduleStickyTextPersist(next);
               }}
-              onDrawingChange={(drawing) => {
-                const next = { ...item, drawing };
-                upsertPlacedSticky(next);
-                void persistStickyUpdate(next);
-              }}
+              pinned
+              onPin={!item.authorId || item.authorId === actorId ? () => unpinSticky(item) : undefined}
               onRemove={() => removePlacedSticky(item.id)}
               onMovePointerDown={(e) => {
+                // 고정된 메모는 보드에 붙어 있으므로 끌어서 옮기지 않습니다.
                 e.stopPropagation();
-                selectPlacedImage(null);
-                selectPlacedText(null);
-                selectPlacedFile(null);
                 selectPlacedSticky(item.id);
-                const p = getPoint(e.nativeEvent);
-                if (!p) return;
-                placedStickyDragRef.current = { id: item.id, mode: 'move', startPoint: p, start: { ...item } };
-                e.currentTarget.setPointerCapture(e.pointerId);
               }}
               onResizePointerDown={(e) => {
                 const p = getPoint(e.nativeEvent);
@@ -5453,6 +6228,50 @@ const CanvasBoard = forwardRef<CanvasBoardHandle, Props>(function CanvasBoard({
               onPointerUp={handlePointerUp}
             />
           ))}
+          {stickyDraft ? (
+            <StickyNoteOverlay
+              note={{
+                id: 'sticky-draft',
+                x: stickyDraft.x,
+                y: stickyDraft.y,
+                width: stickyDraft.width,
+                height: stickyDraft.height,
+                color: stickyDraft.color,
+                text: stickyDraft.text,
+                drawing: '',
+              }}
+              selected
+              canEdit
+              draft
+              onSelect={() => {}}
+              onTextChange={(text) => setStickyDraft((prev) => (prev ? { ...prev, text } : prev))}
+              pinned={false}
+              onPin={placeStickyFromDraft}
+              onRemove={() => setStickyDraft(null)}
+              onMovePointerDown={(e) => {
+                e.stopPropagation();
+                const p = getPoint(e.nativeEvent);
+                if (!p) return;
+                stickyDraftDragRef.current = { startPoint: p, x: stickyDraft.x, y: stickyDraft.y };
+                e.currentTarget.setPointerCapture(e.pointerId);
+              }}
+              onResizePointerDown={(e) => e.stopPropagation()}
+              onPointerMove={(e) => {
+                const drag = stickyDraftDragRef.current;
+                if (!drag) return;
+                const p = getPoint(e.nativeEvent);
+                if (!p) return;
+                setStickyDraft((prev) => (prev ? {
+                  ...prev,
+                  x: drag.x + (p.x - drag.startPoint.x),
+                  y: drag.y + (p.y - drag.startPoint.y),
+                } : prev));
+              }}
+              onPointerUp={() => {
+                stickyDraftDragRef.current = null;
+              }}
+            />
+          ) : null}
         </div>
 
         <input

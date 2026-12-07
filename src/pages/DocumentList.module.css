@@ -69,7 +69,8 @@
   padding: 0 10px 12px;
   margin-bottom: -1px;
 
-  font-size: var(--text-2xl);
+  /* 문서 탭·AI 요약 그룹 탭(같은 .tab) 글자 크기. AI 요약 목록도 이 클래스를 그대로 씁니다. */
+  font-size: var(--text-md);
   /* 피그마 탭 제목은 500(medium) — 예전 600은 시안보다 굵었습니다 */
   font-weight: var(--weight-medium);
   color: var(--color-text-faint);
@@ -161,14 +162,14 @@
   justify-content: center;
   gap: 8px;
 
-  /* 피그마 161×35 → 113×25px */
-  width: 113px;
+  /* 피그마 161×35 → 113×25px. 올리는 중 문구가 잘리지 않게 최소 폭만 고정합니다. */
+  min-width: 113px;
   height: 25px;
 
   border: none;
   border-radius: var(--radius-md);
 
-  padding: 0;
+  padding: 0 10px;
 
   background: var(--color-primary-soft);
   color: #fff;
@@ -186,6 +187,7 @@
   background: var(--color-primary-hover);
 }
 
+
 .uploadButton svg {
   /* 피그마 아이콘 19px × 0.703 ≈ 13px (글자와 같은 줄 높이로 14px) */
   width: 14px;
@@ -196,13 +198,19 @@
    문서 목록 — 문서명 / 연결된 회의 / 업로드 날짜 / 올린 사람 / 열기
 ========================================= */
 
-/* 시안 열 시작 위치(문서명 / 연결된 회의 / 업로드 날짜 / 올린 사람 / 즐겨찾기·더보기)에서 계산한 비율 */
-/* minmax(0, …)로 감싼 이유: 그냥 "Nfr"은 최소 폭이 내용 폭(auto)이라, 행마다 글자 길이가 다르면 칸 폭이 행별로
-   조금씩 달라져 머리글(문서명/연결된 회의…)과 데이터 글자의 시작 위치가 5~12px씩 어긋났습니다.
-   최소 폭을 0으로 고정하면 머리글·모든 행이 똑같은 칸 폭을 가져 세로로 정확히 정렬됩니다 */
+/* 문서명은 아이콘 때문에 넓게 두고, 나머지 글자 칸은 비슷한 폭으로 나눠 가운데 정렬이 한쪽으로 치우치지 않게 합니다.
+   minmax(0, …)는 행마다 글자 길이가 달라도 칸 폭이 흔들리지 않게 최소 폭을 0으로 고정합니다. */
 :global(.doc-row) {
   grid-template-columns:
-    minmax(0, 6.5fr) minmax(0, 5.9fr) minmax(0, 3.9fr) minmax(0, 2.9fr) minmax(0, 1fr);
+    minmax(0, 2.8fr) minmax(0, 2fr) minmax(0, 1.6fr) minmax(0, 1.4fr) minmax(0, 0.8fr);
+}
+
+/* 연결된 회의 · 업로드 날짜 · 올린 사람 — 머리글과 칸 내용을 그 열의 가운데에 둡니다.
+   문서명(아이콘)과 오른쪽 별·더보기는 그대로 둡니다. */
+.docList :global(.doc-row) > :nth-child(2),
+.docList :global(.doc-row) > :nth-child(3),
+.docList :global(.doc-row) > :nth-child(4) {
+  text-align: center;
 }
 
 /* 행 — 시안은 행 높이 120px(×0.703 ≈ 84px), 구분선 #C6C6C6, 글자 20px(→ 14px).
@@ -212,6 +220,9 @@
   border-bottom: 1px solid #c6c6c6;
   font-size: var(--text-md);
 }
+
+/* 데이터 행은 아이콘(.fileIcon)의 세로 중앙에 날짜·올린 사람 등 다른 칸이 맞게,
+   전역 .list-row와 같은 align-items:center를 그대로 씁니다(시안 기준). */
 
 /* 문서 목록 전용 패널 — 공용 .list-card(흰 배경/테두리/그림자)를 안 쓰고,
    페이지 배경 위에 .list-row의 구분선만 보이게 둡니다(피그마 기준).
@@ -263,9 +274,9 @@
   padding-left: 5px;
 }
 
-/* 「올린 사람」 열(머리글 + 데이터)은 피그마에서 오른쪽 정렬입니다 */
+/* 「올린 사람」은 그 열 가운데에 둡니다. 위의 nth-child 규칙과 같이 가운데 정렬입니다. */
 .uploaderCol {
-  text-align: right;
+  text-align: center;
 }
 
 .uploaderCell {
@@ -283,6 +294,7 @@
    열리도록 button으로 바꿔서, 기본 button 스타일을 지우고 기존 span 모양 그대로 유지합니다 */
 .titleCell {
   display: flex;
+  /* 아이콘을 문서명 + "형식·크기" 두 줄의 세로 중앙에 맞춥니다(시안 기준) */
   align-items: center;
   /* 시안: 아이콘(50px) → 문서명 간격 49px ≈ 34px */
   gap: 32px;
@@ -308,6 +320,7 @@
 
 /* 문서명 + 그 아래 "형식 · 크기" 두 줄 */
 .titleText {
+  flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -327,6 +340,22 @@
 
   font-size: var(--text-md);
   color: #a2a2a2;
+}
+
+.pendingMark {
+  color: var(--color-primary);
+}
+
+.renameInput {
+  width: 100%;
+  min-width: 8em;
+  box-sizing: border-box;
+  border: 1px solid var(--color-primary, #667c55);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #333;
 }
 
 /* 문서명 수정 입력창 — 검색창과 같은 테두리 톤 */
@@ -418,21 +447,6 @@
 .iconButton img {
   width: 18px;
   height: 18px;
-}
-
-.starIcon {
-  width: 18px;
-  height: 18px;
-
-  color: var(--color-primary);
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.8;
-  stroke-linejoin: round;
-}
-
-.starIconOn {
-  fill: currentColor;
 }
 
 .moreMenuWrapper {
@@ -591,11 +605,37 @@
   cursor: default;
 }
 
-/* 펼쳐진 문서들 — 그룹 행보다 살짝 들여쓰고 옅은 배경으로 그룹 안의 문서임을 구분 */
+/* 펼친 파일은 그룹 행 바로 아래에서 위쪽부터 쌓입니다. 가운데 뜨는 첨부 팝업을 쓰지 않습니다. */
 .groupDocs {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
   background: rgba(0, 0, 0, 0.015);
 }
 
 .groupDocs > :global(.doc-row) > :first-child {
   padding-left: var(--space-14);
+}
+
+/* 파일명 | 이름 변경 | 다운로드. 목록 열 가운데 정렬이 버튼을 가운데로 밀지 않게 덮습니다. */
+.docList .groupFileRow {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+.docList .groupFileRow > :nth-child(2),
+.docList .groupFileRow > :nth-child(3) {
+  text-align: right;
+}
+
+.groupFileRow .titleCell,
+.titleCellStatic {
+  cursor: default;
+}
+
+.groupFileStatus {
+  padding: 14px 33px 14px 48px;
+  border-bottom: 1px solid #c6c6c6;
+  font-size: var(--text-md);
+  color: var(--color-text-faint);
 }

@@ -68,17 +68,17 @@ export default function CanvasPage() {
     let mounted = true;
 
     const init = async () => {
-      const { data: sessionData } = await supabase.auth.getSession();
+      const { data: userData, error: authError } = await supabase.auth.getUser();
       if (!mounted) return;
 
-      if (!sessionData.session) {
+      if (authError || !userData.user) {
         alert('캔버스를 사용하려면 로그인이 필요합니다.');
         navigate('/');
         return;
       }
 
       if (groupId) {
-        const userId = sessionData.session.user.id;
+        const userId = userData.user.id;
         setUserId(userId);
         const access = await ensureGroupCanvasAccess(groupId, userId);
 
@@ -116,7 +116,7 @@ export default function CanvasPage() {
     setEraserActive(false);
     setAreaEraseActive(false);
     if (next === 'stamp') {
-      // 메모장: 도구만 고르고, 화면을 한 번 더 클릭해야 붙습니다.
+      // 메모장: 작성 창만 띄우고, 추가를 눌러야 보드에 붙습니다.
       canvasBoardRef.current?.setStickyPaperColor(stickyColor);
       canvasBoardRef.current?.addStickyNote();
       return;

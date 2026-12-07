@@ -1,6 +1,7 @@
 import { supabase } from '../services/supabaseClient';
 import { getApiBase } from './apiBase';
-import type { MeetingSharedFile } from './meetingChat';
+import { bearerHeaders } from './authHeader';
+import { preferDisplayName, type MeetingSharedFile } from './meetingChat';
 import { notifyDocumentUpload } from './notifications';
 
 /** meetings.attachments / 서버 meeting-docs 에 넣을 형태로 맞춥니다. */
@@ -12,6 +13,7 @@ export function toMeetingAttachments(files: MeetingSharedFile[]) {
     size: f.size,
     mime: f.mime,
     ts: f.ts,
+    ...(typeof f.uploadedBy === 'string' && f.uploadedBy ? { uploadedBy: f.uploadedBy } : {}),
   }));
 }
 
@@ -19,9 +21,8 @@ function meetingTitleFromNow(now = new Date()) {
   return `${now.getFullYear()}년 ${now.getMonth() + 1}월 ${now.getDate()}일 회의`;
 }
 
-function uploadHeaders(): HeadersInit | undefined {
-  const uploadToken = import.meta.env.VITE_MEETING_UPLOAD_TOKEN as string | undefined;
-  return uploadToken ? { 'x-upload-token': uploadToken, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
+async function uploadHeaders() {
+  return bearerHeaders({ 'Content-Type': 'application/json' });
 }
 
 /** 서버 디스크에 회의 첨부 목록을 저장합니다. (DB 컬럼 없이도 문서 탭에서 조회 가능) */
@@ -35,7 +36,7 @@ export async function saveMeetingDocToServer(options: {
   try {
     const res = await fetch(`${getApiBase()}/api/meeting-docs/${encodeURIComponent(options.meetingId)}`, {
       method: 'PUT',
-      headers: uploadHeaders(),
+      headers: await uploadHeaders(),
       body: JSON.stringify({
         groupId: options.groupId,
         title: options.title,
@@ -60,7 +61,9 @@ export async function fetchMeetingDocAttachments(
 ): Promise<ReturnType<typeof toMeetingAttachments>> {
   const qs = groupId ? `?groupId=${encodeURIComponent(groupId)}` : '';
   try {
-    const res = await fetch(`${getApiBase()}/api/meeting-docs/${encodeURIComponent(meetingId)}${qs}`);
+    const res = await fetch(`${getApiBase()}/api/meeting-docs/${encodeURIComponent(meetingId)}${qs}`, {
+      headers: await bearerHeaders(),
+    });
     if (!res.ok) return [];
     const data = (await res.json()) as { files?: unknown };
     if (!Array.isArray(data.files)) return [];
@@ -74,6 +77,7 @@ export async function fetchMeetingDocAttachments(
         size: typeof item.size === 'number' ? item.size : 0,
         mime: typeof item.mime === 'string' ? item.mime : 'application/octet-stream',
         ts: typeof item.ts === 'number' ? item.ts : 0,
+        ...(typeof item.uploadedBy === 'string' && item.uploadedBy ? { uploadedBy: item.uploadedBy } : {}),
       }));
   } catch {
     return [];
@@ -89,7 +93,9 @@ export async function fetchGroupMeetingDocs(groupId: string): Promise<Array<{
   files: ReturnType<typeof toMeetingAttachments>;
 }>> {
   try {
-    const res = await fetch(`${getApiBase()}/api/meeting-docs?groupId=${encodeURIComponent(groupId)}`);
+    const res = await fetch(`${getApiBase()}/api/meeting-docs?groupId=${encodeURIComponent(groupId)}`, {
+      headers: await bearerHeaders(),
+    });
     if (!res.ok) return [];
     const data = (await res.json()) as unknown;
     if (!Array.isArray(data)) return [];
@@ -123,7 +129,9 @@ export async function fetchGroupMeetingDocs(groupId: string): Promise<Array<{
 export async function fetchGroupChatFiles(groupId: string): Promise<ReturnType<typeof toMeetingAttachments>> {
   if (!groupId) return [];
   try {
-    const res = await fetch(`${getApiBase()}/api/chat-files?groupId=${encodeURIComponent(groupId)}`);
+    const res = await fetch(`${getApiBase()}/api/chat-files?groupId=${encodeURIComponent(groupId)}`, {
+      headers: await bearerHeaders(),
+    });
     if (!res.ok) return [];
     const data = (await res.json()) as unknown;
     if (!Array.isArray(data)) return [];
@@ -137,22 +145,33 @@ export async function fetchGroupChatFiles(groupId: string): Promise<ReturnType<t
         size: typeof item.size === 'number' ? item.size : 0,
         mime: typeof item.mime === 'string' ? item.mime : 'application/octet-stream',
         ts: typeof item.ts === 'number' ? item.ts : 0,
+        ...(typeof item.uploadedBy === 'string' && item.uploadedBy ? { uploadedBy: item.uploadedBy } : {}),
       }));
   } catch {
     return [];
   }
 }
 
+/** 날짜만 있는 문자열은 UTC 자정이 아니라 그 달력 날짜로 읽습니다. */
+function calendarDate(value: string | number): Date | null {
+  if (typeof value === 'string') {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+    if (match) return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  }
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+/** 같은 날 회의를 한 줄로 묶을 때 쓰는 로컬 날짜 키. */
+export function localDayKey(value: string | number) {
+  const date = calendarDate(value);
+  if (!date) return String(value);
+  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+}
+
 /** 같은 날짜(로컬)인지 — 회의일과 업로드일을 맞출 때 씁니다. */
 export function isSameLocalDay(aIso: string | number, bIso: string | number) {
-  const a = new Date(aIso);
-  const b = new Date(bIso);
-  if (Number.isNaN(a.getTime()) || Number.isNaN(b.getTime())) return false;
-  return (
-    a.getFullYear() === b.getFullYear()
-    && a.getMonth() === b.getMonth()
-    && a.getDate() === b.getDate()
-  );
+  return localDayKey(aIso) === localDayKey(bIso);
 }
 
 /** path 기준으로 첨부 목록을 합칩니다. */
@@ -164,7 +183,16 @@ function mergeAttachmentLists(
     if (!list) continue;
     for (const f of toMeetingAttachments(list as MeetingSharedFile[])) {
       if (!f.path) continue;
-      byPath.set(f.path, f);
+      const prev = byPath.get(f.path);
+      if (!prev) {
+        byPath.set(f.path, f);
+        continue;
+      }
+      byPath.set(f.path, {
+        ...f,
+        name: preferDisplayName(prev.name, f.name),
+        ...(f.uploadedBy || prev.uploadedBy ? { uploadedBy: f.uploadedBy || prev.uploadedBy } : {}),
+      });
     }
   }
   return [...byPath.values()];
@@ -217,7 +245,10 @@ export async function syncMeetingAttachmentsDoc(options: {
   const date = now.toISOString();
   let meetingId = options.meetingId;
   const errors: string[] = [];
-  const incoming = toMeetingAttachments(files);
+  const incoming = toMeetingAttachments(files.map((file) => ({
+    ...file,
+    uploadedBy: file.uploadedBy || userId || null,
+  })));
   let previousPaths = new Set<string>();
   let attachPayload = incoming;
 
@@ -287,16 +318,13 @@ export async function syncMeetingAttachmentsDoc(options: {
       attachPayload = mergeAttachmentLists(prev, files);
     }
 
+    // 제목은 바꾸지 않습니다. 녹화 종료 때 넣은 화이트보드 이름을 날짜로 덮어쓰지 않기 위해서입니다.
     const { error } = await supabase
       .from('meetings')
-      .update({ attachments: attachPayload, title })
+      .update({ attachments: attachPayload })
       .eq('id', meetingId);
     if (error && !/attachments/i.test(error.message)) {
-      const fallback = await supabase
-        .from('meetings')
-        .update({ title })
-        .eq('id', meetingId);
-      if (fallback.error) errors.push(error.message);
+      errors.push(error.message);
     }
   }
 

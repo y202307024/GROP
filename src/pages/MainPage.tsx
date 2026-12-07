@@ -7,11 +7,14 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { supabase } from '../services/supabaseClient';
 import { addGroupMember, joinGroupByInviteCode } from '../utils/joinGroup';
 import AppShell from '../components/AppShell';
+import { createScaledPortal } from '../components/AppScaleLayer';
 import GroupModal from '../components/GroupModal';
 import Icon from '../components/Icon';
-import { loadGroupFaceIndex, meetingAttendeeCount } from '../components/MeetingAttendeeFaces';
+import { loadGroupFaceIndex, meetingAttendeeCount } from '../utils/meetingAttendees';
 import { liveHeadcount, liveRoomForMeeting, useLiveRooms } from '../utils/liveMeeting';
-import { isListedMeeting } from '../utils/meetingVideo';
+import { isListedMeeting, isRecordedMeeting } from '../utils/meetingVideo';
+import { fetchGroupChatFiles, fetchGroupMeetingDocs, fetchMeetingDocAttachments, isSameLocalDay, localDayKey } from '../utils/meetingDocs';
+import { displayFileName, downloadMeetingFile, formatChatFileSize, preferDisplayName } from '../utils/meetingChat';
 import { useGroupMemberAvatars } from '../hooks/useGroupMemberAvatars';
 import { getAvatarSrc } from '../utils/avatarOptions';
 import { findNextLocalSchedule, loadLocalSchedules } from '../utils/localSchedules';
@@ -28,6 +31,7 @@ type Group = {
   id: string;
   name: string;
   invite_code: string;
+  avatar_url: string | null;
 };
 
 // 그룹 카드에 표시할 "회의 N / 문서 N / 멤버 N" — group_id별로 집계해서 보관합니다.
@@ -47,7 +51,102 @@ type MeetingRow = {
   chat_log?: unknown;
   created_by?: string | null;
   video_status?: string | null;
+  video_url?: string | null;
+  video_key?: string | null;
+  /** 회의 중에 올린 파일. 완료된 회의는 이게 있을 때만 문서 목록에 둡니다. */
+  attachments?: unknown;
 };
+
+/** 경로가 같은 파일은 한 번만 두고, 회의 행과 문서 탭이 보는 파일을 합칩니다. */
+function unionUploadedFiles(...lists: unknown[]): { path: string; name: string }[] {
+  const byPath = new Map<string, { path: string; name: string }>();
+  for (const raw of lists) {
+    const value = typeof raw === 'string'
+      ? (() => { try { return JSON.parse(raw) as unknown; } catch { return null; } })()
+      : raw;
+    if (!Array.isArray(value)) continue;
+    for (const item of value) {
+      if (!item || typeof item !== 'object') continue;
+      const file = item as { path?: unknown; name?: unknown };
+      if (typeof file.path !== 'string' || !file.path || typeof file.name !== 'string' || !file.name) continue;
+      const prev = byPath.get(file.path);
+      // 이미 올린 파일명이 있으면 유지합니다. 저장용 이름만 있을 때만 다른 쪽 이름으로 바꿉니다.
+      byPath.set(file.path, {
+        path: file.path,
+        name: prev ? preferDisplayName(prev.name, file.name) : file.name,
+      });
+    }
+  }
+  return [...byPath.values()];
+}
+
+/**
+ * 문서 탭에 뜨는 파일(회의 행, 서버 문서, 같은 날 디스크 파일)을 메인 목록에도 붙입니다.
+ * 최근 회의만 보면, 예전에 올리고 문서 탭에만 있는 회의가 빠집니다.
+ */
+async function mergeDocumentTabFiles(rows: MeetingRow[], groupIds: string[]): Promise<MeetingRow[]> {
+  const byId = new Map(rows.map((row) => [row.id, { ...row }]));
+  await Promise.all(groupIds.map(async (gid) => {
+    const serverDocs = await fetchGroupMeetingDocs(gid);
+    const missingIds = serverDocs
+      .filter((doc) => doc.files.length > 0 && !byId.has(doc.id))
+      .map((doc) => doc.id);
+    if (missingIds.length > 0) {
+      const extra = await loadMeetingsByIds(missingIds);
+      for (const row of extra) {
+        if (!isListedMeeting(row) || byId.has(row.id)) continue;
+        byId.set(row.id, row);
+      }
+    }
+    for (const doc of serverDocs) {
+      if (doc.files.length === 0) continue;
+      const prev = byId.get(doc.id);
+      if (prev) {
+        byId.set(doc.id, { ...prev, attachments: unionUploadedFiles(prev.attachments, doc.files) });
+        continue;
+      }
+      // DB에 행이 없어도 문서 탭에 파일이 있으면 그 회의를 목록에 남깁니다.
+      byId.set(doc.id, {
+        id: doc.id,
+        title: doc.title || null,
+        date: doc.date,
+        summary: null,
+        group_id: doc.groupId || gid,
+        attachments: doc.files,
+      });
+    }
+    const diskFiles = await fetchGroupChatFiles(gid);
+    if (diskFiles.length === 0) return;
+    for (const [id, row] of byId) {
+      if (row.group_id !== gid) continue;
+      const sameDay = diskFiles.filter((file) => file.ts && isSameLocalDay(file.ts, row.date));
+      if (sameDay.length === 0) continue;
+      byId.set(id, { ...row, attachments: unionUploadedFiles(row.attachments, sameDay) });
+    }
+  }));
+  return [...byId.values()].sort(
+    (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime(),
+  );
+}
+
+/** 올린 파일로 셀 수 있는 첨부가 있는지. 이름과 경로가 있는 항목만 봅니다. */
+function hasUploadedFiles(raw: unknown): boolean {
+  let value = raw;
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value) as unknown;
+    } catch {
+      return false;
+    }
+  }
+  if (!Array.isArray(value)) return false;
+  return value.some((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const file = item as { path?: unknown; name?: unknown };
+    return typeof file.path === 'string' && file.path.length > 0
+      && typeof file.name === 'string' && file.name.length > 0;
+  });
+}
 
 /**
  * 그룹마다 마지막 회의 시각. date는 회의가 만들어진 시각이고,
@@ -76,18 +175,19 @@ async function latestMeetingTimeByGroup(ids: string[]) {
   return latest;
 }
 
-/** 하단 패널에 보여줄 카드 수 — 회의 목록 5장, 최근 AI 요약 4장. 카드 높이는 패널 높이를 이 수로 나눠 가집니다 */
+/** 하단 패널에 보여줄 카드 수 — 문서 목록 5장, 최근 AI 요약 4장. 두 목록 모두 패널을 나눠 늘리지 않고 위에서부터 쌓습니다 */
 const MEETING_VISIBLE = 5;
 const SUMMARY_VISIBLE = 4;
-/** 회의를 넉넉히 가져와서, 그중 요약이 있는 것만 골라 AI 요약 4장을 채웁니다 */
-const MAX_MEETINGS = 12;
+/** 회의를 넉넉히 가져와서, 그중 요약이 있는 것만 골라 AI 요약 4장을 채웁니다.
+ *  문서 목록은 완료·파일 없는 회의를 빼므로, 그 뒤를 채울 수 있게 조금 더 읽습니다. */
+const MAX_MEETINGS = 40;
 
 /**
  * 최근 회의. 참석자 칸이 아직 없는 DB에서는 그 칸만 빼고 다시 읽습니다.
  * 한 칸이 없다고 참석자 정보를 통째로 버리지 않습니다.
  */
 async function loadRecentMeetings(groupIds: string[]): Promise<MeetingRow[]> {
-  const columns = ['id', 'title', 'date', 'summary', 'group_id', 'attendees', 'chat_log', 'created_by', 'video_status'];
+  const columns = ['id', 'title', 'date', 'summary', 'group_id', 'attendees', 'chat_log', 'created_by', 'video_status', 'video_url', 'video_key', 'attachments'];
   const base = ['id', 'title', 'date', 'summary', 'group_id'];
   for (let attempt = 0; attempt < columns.length; attempt += 1) {
     const result = await supabase
@@ -113,7 +213,7 @@ async function loadRecentMeetings(groupIds: string[]): Promise<MeetingRow[]> {
 /** 진행중 방이 최근 목록 밖에 있으면 그 회의 행을 따로 읽습니다. */
 async function loadMeetingsByIds(ids: string[]): Promise<MeetingRow[]> {
   if (ids.length === 0) return [];
-  const columns = ['id', 'title', 'date', 'summary', 'group_id', 'attendees', 'chat_log', 'created_by', 'video_status'];
+  const columns = ['id', 'title', 'date', 'summary', 'group_id', 'attendees', 'chat_log', 'created_by', 'video_status', 'video_url', 'video_key', 'attachments'];
   const base = ['id', 'title', 'date', 'summary', 'group_id'];
   for (let attempt = 0; attempt < columns.length; attempt += 1) {
     const result = await supabase.from('meetings').select(columns.join(', ')).in('id', ids);
@@ -140,7 +240,7 @@ function formatMeetingDate(dateStr: string) {
 
 /**
  * 메인 대시보드
- * grop/js/main.js 의 메인 HTML 구조를 그대로 쓰고, 그룹/회의 데이터만 실제 DB에서 채웁니다.
+ * 화면 구조는 grop/css/main.css 전역 클래스를 쓰고, 그룹/회의 데이터만 실제 DB에서 채웁니다.
  */
 export default function MainPage() {
   const navigate = useNavigate();
@@ -148,6 +248,11 @@ export default function MainPage() {
   const [groupName, setGroupName] = useState('');
   const [groups, setGroups] = useState<Group[]>([]);
   const [meetings, setMeetings] = useState<MeetingRow[]>([]);
+  /** 문서 목록에서 연 회의의 첨부 파일 창. 회의 상세 대신 문서 탭과 같은 목록을 보여 줍니다. */
+  const [openDoc, setOpenDoc] = useState<MeetingRow | null>(null);
+  const [openFiles, setOpenFiles] = useState<Array<{ id: string; name: string; path: string; size: number }>>([]);
+  const [loadingFiles, setLoadingFiles] = useState(false);
+  const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
   // 그룹 카드/회의 행의 "참석자" 자리에 그릴 실제 그룹원 프로필 이미지(그룹별)
   const memberAvatars = useGroupMemberAvatars([...groups.map((g) => g.id), ...meetings.map((m) => m.group_id)]);
   // "최근 그룹" 카드의 회의/문서/멤버 수 — group_id를 키로 저장합니다.
@@ -189,27 +294,11 @@ export default function MainPage() {
     return () => { stop = true; };
   }, [liveRooms, meetings]);
 
-  useEffect(() => {
-    const init = async () => {
-      const { data: userData } = await supabase.auth.getUser();
-      if (!userData.user) { navigate('/'); return; }
-      setUserId(userData.user.id);
-      await fetchGroups(userData.user.id);
-      setLoaded(true);
-    };
-    init();
-  }, []);
-
-  useEffect(() => {
-    if (!userId) return;
-    const timer = window.setInterval(() => { void fetchGroups(userId); }, 5000);
-    return () => window.clearInterval(timer);
-  }, [userId]);
-
+  // effect보다 위에 둡니다. 아래에서 선언하면 5초 갱신이 함수 변경을 따라가지 못한다고 린트가 봅니다.
   const fetchGroups = async (uid: string) => {
     const { data } = await supabase
       .from('group_members')
-      .select('group_id, groups(id, name, invite_code)')
+      .select('group_id, groups(id, name, invite_code, avatar_url)')
       .eq('user_id', uid);
     const seen = new Set<string>();
     const list: Group[] = [];
@@ -231,7 +320,12 @@ export default function MainPage() {
     }
     // 참석자 수는 attendees·채팅·저장한 사람으로 셉니다. 없는 칸만 빼고 다시 읽습니다.
     const loadedMeetings = await loadRecentMeetings(ids);
-    setMeetings(loadedMeetings.filter((row) => isListedMeeting(row)));
+    // 문서 탭에 있는 업로드 파일을 같이 붙여, 완료된 회의라도 그 문서가 목록에 남게 합니다.
+    const withFiles = await mergeDocumentTabFiles(
+      loadedMeetings.filter((row) => isListedMeeting(row)),
+      ids,
+    );
+    setMeetings(withFiles);
     // 카드 4장은 가입 순이 아니라, 그 그룹에서 가장 최근에 회의한 순입니다.
     const latestMeetingAt = await latestMeetingTimeByGroup(ids);
     const ranked = list
@@ -276,6 +370,23 @@ export default function MainPage() {
     }
     setGroupStats(stats);
   };
+
+  useEffect(() => {
+    const init = async () => {
+      const { data: userData } = await supabase.auth.getUser();
+      if (!userData.user) { navigate('/'); return; }
+      setUserId(userData.user.id);
+      await fetchGroups(userData.user.id);
+      setLoaded(true);
+    };
+    init();
+  }, []);
+
+  useEffect(() => {
+    if (!userId) return;
+    const timer = window.setInterval(() => { void fetchGroups(userId); }, 5000);
+    return () => window.clearInterval(timer);
+  }, [userId]);
 
   const createGroup = async () => {
     if (!groupName.trim()) return;
@@ -334,6 +445,122 @@ export default function MainPage() {
   const nextMeetingDateLabel = nextSchedule
     ? `${nextSchedule.when.getMonth() + 1}월 ${nextSchedule.when.getDate()}일`
     : '';
+
+  /** 회의 행·서버·같은 날 파일 중 실제로 받을 수 있는 첨부만 고릅니다. */
+  const filesFrom = (raw: unknown) => {
+    const value = typeof raw === 'string'
+      ? (() => { try { return JSON.parse(raw) as unknown; } catch { return null; } })()
+      : raw;
+    if (!Array.isArray(value)) return [];
+    return value.flatMap((item) => {
+      if (!item || typeof item !== 'object') return [];
+      const file = item as { id?: unknown; name?: unknown; path?: unknown; size?: unknown };
+      if (typeof file.path !== 'string' || !file.path || typeof file.name !== 'string' || !file.name) return [];
+      return [{
+        id: typeof file.id === 'string' ? file.id : file.path,
+        name: file.name,
+        path: file.path,
+        size: typeof file.size === 'number' ? file.size : 0,
+      }];
+    });
+  };
+
+  // 완료된 문서를 누르면 회의 상세 대신, 문서 탭과 같은 첨부 파일 창을 엽니다.
+  const openDocumentFiles = async (meeting: MeetingRow) => {
+    setOpenDoc(meeting);
+    setOpenFiles(filesFrom(meeting.attachments));
+    setLoadingFiles(true);
+    try {
+      const serverFiles = await fetchMeetingDocAttachments(meeting.id, meeting.group_id);
+      const saved = filesFrom(meeting.attachments);
+      // 한 줄로 합친 회의의 파일이 서버 목록에만 있거나, 반대로 모아 둔 첨부에만 있어도 같이 엽니다.
+      const byPath = new Map<string, { id: string; name: string; path: string; size: number }>();
+      for (const file of [...serverFiles, ...saved]) {
+        if (!file.path) continue;
+        byPath.set(file.path, {
+          id: file.id || file.path,
+          name: file.name,
+          path: file.path,
+          size: file.size || 0,
+        });
+      }
+      if (byPath.size > 0) {
+        setOpenFiles([...byPath.values()]);
+        return;
+      }
+      const groupFiles = await fetchGroupChatFiles(meeting.group_id);
+      setOpenFiles(groupFiles.filter((file) => file.ts && isSameLocalDay(file.ts, meeting.date)));
+    } finally {
+      setLoadingFiles(false);
+    }
+  };
+
+  const downloadOpenFile = async (file: { name: string; path: string }) => {
+    setDownloadingPath(file.path);
+    try {
+      await downloadMeetingFile(file);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '파일을 내려받지 못했습니다.');
+    } finally {
+      setDownloadingPath(null);
+    }
+  };
+
+  const openDocLabel = openDoc
+    ? groups.find((group) => group.id === openDoc.group_id)?.name?.trim() || '그룹'
+    : '';
+
+  // 문서 목록: 같은 회의방은 한 줄이고, 그 방에서 올린 파일은 첨부 목록에 여러 개로 모읍니다.
+  const documentMeetings = useMemo(() => {
+    const buckets = new Map<string, MeetingRow[]>();
+    for (const meeting of meetings) {
+      const list = buckets.get(meeting.group_id) ?? [];
+      list.push(meeting);
+      buckets.set(meeting.group_id, list);
+    }
+    const collapsed = [...buckets.values()].map((list) => {
+      const sorted = [...list].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      const live = liveReady ? sorted.find((row) => liveRoomForMeeting(liveRooms, row, meetings)) : undefined;
+      const base = live ?? sorted[0];
+      return {
+        ...base,
+        summary: sorted.find((row) => row.summary)?.summary ?? base.summary,
+        attachments: unionUploadedFiles(...sorted.map((row) => row.attachments)),
+      };
+    });
+    return collapsed
+      .filter((m) => {
+        const inRoom = liveReady && liveRoomForMeeting(liveRooms, m, meetings) != null;
+        return inRoom || hasUploadedFiles(m.attachments);
+      })
+      .sort((a, b) => {
+        const aLive = liveReady && liveRoomForMeeting(liveRooms, a, meetings) ? 1 : 0;
+        const bLive = liveReady && liveRoomForMeeting(liveRooms, b, meetings) ? 1 : 0;
+        return bLive - aLive;
+      })
+      .slice(0, MEETING_VISIBLE);
+  }, [meetings, liveRooms, liveReady]);
+
+  // 최근 AI 요약: 그룹 보드마다 나누지 않고, 같은 회의방·같은 날의 녹화 하나만 보여 줍니다.
+  const recentSummaries = useMemo(() => {
+    const buckets = new Map<string, MeetingRow[]>();
+    for (const meeting of meetings) {
+      if (!meeting.summary?.trim() && !isRecordedMeeting(meeting)) continue;
+      const key = `${meeting.group_id}::${localDayKey(meeting.date)}`;
+      const list = buckets.get(key) ?? [];
+      list.push(meeting);
+      buckets.set(key, list);
+    }
+    return [...buckets.values()]
+      .map((list) => {
+        const sorted = [...list].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+        const recorded = sorted.find((row) => isRecordedMeeting(row) && row.summary?.trim());
+        return recorded ?? sorted.find((row) => row.summary?.trim()) ?? null;
+      })
+      .filter((row): row is MeetingRow => !!row?.summary?.trim())
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+      .slice(0, SUMMARY_VISIBLE);
+  }, [meetings]);
 
   return (
     <AppShell activePage="main">
@@ -396,7 +623,9 @@ export default function MainPage() {
                   onClick={() => navigate(`/group/${g.id}`)}
                 >
                   {/* 시안처럼 각 요소를 카드 안에 비율 좌표로 배치합니다(CSS 참고) */}
-                  <div className={styles.groupCardBadge}>{g.name.trim().charAt(0) || 'G'}</div>
+                  <div className={styles.groupCardBadge}>
+                    {g.avatar_url ? <img src={g.avatar_url} alt="" /> : g.name.trim().charAt(0) || 'G'}
+                  </div>
                   <div className={styles.groupCardName}>{g.name}</div>
                   <div className={styles.groupCardInvite}>초대코드 {g.invite_code}</div>
                   <div className={styles.groupCardMembers}>
@@ -445,18 +674,14 @@ export default function MainPage() {
           <div className={styles.dashboardRow}>
           <section className={`${styles.panel} ${styles.meetingPanel}`}>
             <div className={styles.meetingCols}>
-              <span>회의 제목</span><span>진행 상태</span><span>날짜</span><span>참석자</span><span>AI 요약</span>
+              <span>그룹</span><span>진행 상태</span><span>날짜</span><span>참석자</span><span>AI 요약</span>
             </div>
             {/* zip의 rectangleGroup(행 하나 = 독립된 흰 카드) 스타일로 — 예전엔 표 한 줄씩
                 구분선(hr)만 있었는데, 지금은 각 회의가 자기 카드를 갖습니다. */}
             <div className={styles.meetingList}>
-              {/* 데이터가 없을 땐 안내 문구를 보여주고, 회의가 생기면 행이 추가됩니다. */}
-              {loaded && meetings.length === 0 && <div className={styles.panelEmpty}>아직 문서가 없어요</div>}
-              {[...meetings].sort((a, b) => {
-                const aLive = liveReady && liveRoomForMeeting(liveRooms, a, meetings) ? 1 : 0;
-                const bLive = liveReady && liveRoomForMeeting(liveRooms, b, meetings) ? 1 : 0;
-                return bLive - aLive;
-              }).slice(0, MEETING_VISIBLE).map((m) => {
+              {/* 진행중 회의는 파일이 없어도 보여주고, 완료된 회의는 올린 파일이 있을 때만 둡니다. */}
+              {loaded && documentMeetings.length === 0 && <div className={styles.panelEmpty}>아직 문서가 없어요</div>}
+              {documentMeetings.map((m) => {
                 // 방 인원을 알기 전에는 완료로 그리지 않습니다. 아는 순간 진행중이면 처음부터 진행중입니다.
                 const room = liveReady ? liveRoomForMeeting(liveRooms, m, meetings) : null;
                 const inRoom = room != null;
@@ -468,12 +693,15 @@ export default function MainPage() {
                   key={m.id}
                   className={styles.meetingCard}
                   onClick={() => {
-                    // 진행중은 회의록이 아니라, 그 그룹 화면(저장 공간·멤버가 있는 위쪽)으로 갑니다.
+                    // 진행중은 그룹 화면으로, 끝난 문서는 회의 상세 대신 첨부 파일 창으로 엽니다.
                     if (inRoom) navigate(`/group/${m.group_id}`);
-                    else navigate(`/group/${m.group_id}/meeting/${m.id}`);
+                    else void openDocumentFiles(m);
                   }}
                 >
-                  <span className={styles.title}>{m.title || '회의'}</span>
+                  {/* 보드 이름 대신 이 회의가 속한 그룹 이름을 보여 줍니다. */}
+                  <span className={styles.title}>
+                    {groups.find((group) => group.id === m.group_id)?.name?.trim() || '그룹'}
+                  </span>
                   <span className={`${styles.statusPill} ${!liveReady ? '' : inRoom ? styles.statusPillProgress : styles.statusPillDone}`}>
                     {!liveReady ? '' : inRoom ? '진행중' : '완료'}
                   </span>
@@ -490,9 +718,22 @@ export default function MainPage() {
 
           <section className={styles.panel}>
             <div className={styles.summaryList}>
-              {loaded && !meetings.some((m) => m.summary) && <div className={styles.panelEmpty}>아직 AI 요약이 없어요</div>}
-              {meetings.filter((m) => m.summary).slice(0, SUMMARY_VISIBLE).map((m) => (
-                <div key={m.id} className={styles.summaryCard}>
+              {loaded && recentSummaries.length === 0 && <div className={styles.panelEmpty}>아직 AI 요약이 없어요</div>}
+              {recentSummaries.map((m) => (
+                // 이 카드의 회의 AI 요약 화면으로 이동합니다. 기본 탭은 요약입니다.
+                <div
+                  key={m.id}
+                  className={styles.summaryCard}
+                  role="link"
+                  tabIndex={0}
+                  onClick={() => navigate(`/ai/${m.id}`)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      navigate(`/ai/${m.id}`);
+                    }
+                  }}
+                >
                   {/* 시안의 문서 아이콘(icon-description.svg, 초록 고정색) — 임시 선형 아이콘(file-text)을 교체 */}
                   <img src={docIcon} alt="" className={styles.docIcon} />
                   <div className={styles.content}>
@@ -513,6 +754,63 @@ export default function MainPage() {
 
       {/* 액션바(새 회의 생성/AI 요약/문서 작성/멤버 관리)를 뺐고, 이 모달(그룹 생성/참가)은
           그룹이 없을 때 나타나는 점선 "그룹 만들기" 칸(위 groupCardAdd)이 엽니다. */}
+      {openDoc ? createScaledPortal(
+        <div
+          className="doc-attach-backdrop"
+          role="presentation"
+          onClick={() => setOpenDoc(null)}
+        >
+          <div
+            className="doc-attach-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="main-doc-attach-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="doc-attach-header">
+              <div>
+                <h2 id="main-doc-attach-title">첨부 파일</h2>
+                <p className="doc-attach-subtitle">{openDocLabel}</p>
+              </div>
+              <button
+                type="button"
+                className="doc-attach-close"
+                aria-label="닫기"
+                onClick={() => setOpenDoc(null)}
+              >
+                ×
+              </button>
+            </div>
+            {loadingFiles ? (
+              <p className="doc-attach-empty">첨부 목록 불러오는 중...</p>
+            ) : openFiles.length === 0 ? (
+              <p className="doc-attach-empty">이 회의에 저장된 첨부 파일이 없습니다.</p>
+            ) : (
+              <ul className="doc-attach-list">
+                {openFiles.map((file) => (
+                  <li key={file.id || file.path} className="doc-attach-item">
+                    <div className="doc-attach-meta">
+                      <span className="doc-attach-name" title={displayFileName(file.name)}>
+                        {displayFileName(file.name)}
+                      </span>
+                      <span className="doc-attach-size">{formatChatFileSize(file.size)}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="doc-attach-download"
+                      disabled={downloadingPath === file.path}
+                      onClick={() => { void downloadOpenFile(file); }}
+                    >
+                      {downloadingPath === file.path ? '받는 중…' : '다운로드'}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>,
+      ) : null}
+
       <GroupModal
         open={modalOpen}
         groupName={groupName}

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, type RefObject } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { RoomEvent } from 'livekit-client';
 import {
@@ -17,6 +17,7 @@ import MeetingDrawingTools, { type MeetingDrawAction } from '../components/Meeti
 import type { ExcalidrawTool } from '../components/ExcalidrawToolbar';
 import { supabase } from '../services/supabaseClient';
 import { getApiBase } from '../utils/apiBase';
+import { bearerHeaders } from '../utils/authHeader';
 import {
   MEETING_FILE_TOPIC,
   decodeMeetingSharedFile,
@@ -192,17 +193,23 @@ function RoomTopHeader({
   groupId?: string;
 }) {
   const room = useRoomContext();
-  const [startedAt, setStartedAt] = useState<number | null>(null);
-  const [elapsed, setElapsed] = useState(0);
+  // 화면에 보이는 시간은 회의 입장 시각이 아니라 녹화 길이입니다. 녹화 전에는 0초에 멈춥니다.
+  const [recordingElapsed, setRecordingElapsed] = useState(0);
+  const [seenRecording, setSeenRecording] = useState(isRecording);
+  // 녹화를 켜거나 끄면 화면 시간을 0부터 다시 셉니다.
+  if (isRecording !== seenRecording) {
+    setSeenRecording(isRecording);
+    setRecordingElapsed(0);
+  }
 
   useEffect(() => {
-    // 늦게 들어온 사람도 먼저 있던 사람의 시작 시각을 써야 진행 시간이 같아집니다.
+    // 화면 시계와는 별개로, 회의 기록에 남길 입장 시각을 참가자끼리 맞춥니다.
     const adopt = (ms: number) => {
       if (!Number.isFinite(ms) || ms <= 0) return;
       const now = Date.now();
       if (ms > now + 10_000) return;
       const value = Math.min(ms, now);
-      setStartedAt((prev) => (prev == null || value < prev ? value : prev));
+      // 화면 시계와 별개로, 회의 기록용 입장 시각만 가장 이른 값으로 유지합니다.
       if (openedAtRef.current == null || value < openedAtRef.current) {
         openedAtRef.current = value;
         rememberRoomOpened(groupId, value);
@@ -259,19 +266,21 @@ function RoomTopHeader({
   }, [room, openedAtRef, groupId]);
 
   useEffect(() => {
-    if (!startedAt) return;
-    const tick = () => setElapsed(Math.floor((Date.now() - startedAt) / 1000));
-    tick();
-    const id = window.setInterval(tick, 1000);
+    // 녹화 버튼을 누르기 전에는 시간을 올리지 않습니다. 누르면 그 시점부터 1초씩 셉니다.
+    if (!isRecording) return;
+    const started = Date.now();
+    const id = window.setInterval(() => {
+      setRecordingElapsed(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
     return () => window.clearInterval(id);
-  }, [startedAt]);
+  }, [isRecording]);
 
   // 그룹명은 우측 사이드바에서 편집 — 헤더는 로고 + 타이머만 둡니다.
   return (
     <header className={`${shell.meetingHeader} ${styles.roomHeader}`}>
       <Link to="/main" className={styles.roomLogo}>GROP</Link>
       <span className={`${styles.meetingTitleTime}${isRecording ? ` ${styles.isRecording}` : ''}`}>
-        {startedAt ? formatMeetingElapsed(elapsed) : '00:00:00'}
+        {formatMeetingElapsed(recordingElapsed)}
       </span>
     </header>
   );
@@ -284,7 +293,10 @@ function RoomTopHeader({
 /** 지금 방에 있는 사람 수. 로컬 참가자도 포함하므로 1이면 혼자 남은 것입니다. */
 function ParticipantCountTracker({ countRef }: { countRef: RefObject<number> }) {
   const participants = useParticipants();
-  countRef.current = participants.length;
+  // 렌더 중에 ref를 쓰지 않습니다. 화면이 반영된 뒤에 넣어야 버려진 렌더가 인원 수를 남기지 않습니다.
+  useLayoutEffect(() => {
+    countRef.current = participants.length;
+  }, [countRef, participants.length]);
   return null;
 }
 
@@ -444,9 +456,12 @@ function RecordingDataSync({
   const onRemoteStartRef = useRef(onRemoteStart);
   const onRemoteStopRef = useRef(onRemoteStop);
   const onResumeRef = useRef(onResume);
-  onRemoteStartRef.current = onRemoteStart;
-  onRemoteStopRef.current = onRemoteStop;
-  onResumeRef.current = onResume;
+  // 구독 effect와 분리합니다. 콜백만 바뀌면 ref만 갱신하고 LiveKit 구독은 다시 걸지 않습니다.
+  useLayoutEffect(() => {
+    onRemoteStartRef.current = onRemoteStart;
+    onRemoteStopRef.current = onRemoteStop;
+    onResumeRef.current = onResume;
+  }, [onRemoteStart, onRemoteStop, onResume]);
 
   useEffect(() => {
     const publish = (type: 'recording:start' | 'recording:query', to?: string) => (
@@ -573,6 +588,7 @@ function RoomContent({
   sharedFilesRef,
   sessionMeetingIdRef,
   chatLogRef,
+  chatFlushRef,
   onLeave,
   onToggleRecord,
   onRemoteStartRecording,
@@ -595,6 +611,8 @@ function RoomContent({
   sessionMeetingIdRef: RefObject<string | null>;
   /** 부모(녹화 저장)와 공유하는 채팅 기록 ref */
   chatLogRef: RefObject<MeetingChatMessage[]>;
+  /** 나가기 직전에 채팅을 회의 행에 남기는 함수 */
+  chatFlushRef: RefObject<(() => Promise<void>) | null>;
   onLeave: () => void;
   onToggleRecord: () => void;
   onRemoteStartRecording: () => void;
@@ -671,17 +689,6 @@ function RoomContent({
       });
   };
 
-  useEffect(() => {
-    const handler = (payload: Uint8Array, _p?: unknown, _k?: unknown, topic?: string) => {
-      if (topic && topic !== MEETING_FILE_TOPIC) return;
-      const file = decodeMeetingSharedFile(payload);
-      if (!file) return;
-      appendSharedFileRef.current(file, false);
-    };
-    room.on(RoomEvent.DataReceived, handler);
-    return () => { room.off(RoomEvent.DataReceived, handler); };
-  }, [room]);
-
   const appendSharedFileRef = useRef<(file: MeetingSharedFile, broadcast: boolean) => void>(() => {});
 
   const appendSharedFile = (file: MeetingSharedFile, broadcast: boolean) => {
@@ -700,7 +707,21 @@ function RoomContent({
       });
     }
   };
-  appendSharedFileRef.current = appendSharedFile;
+  // 수신 구독보다 앞에서 ref를 바꿉니다. 구독은 room이 바뀔 때만 다시 겁니다.
+  useLayoutEffect(() => {
+    appendSharedFileRef.current = appendSharedFile;
+  }, [appendSharedFile]);
+
+  useEffect(() => {
+    const handler = (payload: Uint8Array, _p?: unknown, _k?: unknown, topic?: string) => {
+      if (topic && topic !== MEETING_FILE_TOPIC) return;
+      const file = decodeMeetingSharedFile(payload);
+      if (!file) return;
+      appendSharedFileRef.current(file, false);
+    };
+    room.on(RoomEvent.DataReceived, handler);
+    return () => { room.off(RoomEvent.DataReceived, handler); };
+  }, [room]);
 
   const handleUploadAttachment = async (file: File) => {
     setUploadingAttachment(true);
@@ -731,7 +752,7 @@ function RoomContent({
     setEraserActive(false);
     setAreaEraseActive(false);
     if (next === 'stamp') {
-      // 메모장: 도구만 고르고, 화면을 한 번 더 클릭해야 붙습니다.
+      // 메모장: 작성 창만 띄우고, 고정을 켜야 보드에 붙습니다.
       canvasBoardRef.current?.setStickyPaperColor(stickyColor);
       canvasBoardRef.current?.addStickyNote();
       return;
@@ -844,6 +865,8 @@ function RoomContent({
           speakerMuted={speakerMuted}
           onSpeakerMutedChange={setSpeakerMuted}
           chatLogRef={chatLogRef}
+          sessionMeetingIdRef={sessionMeetingIdRef}
+          chatFlushRef={chatFlushRef}
         />
       </main>
       <footer className={`${shell.bottomBar} ${styles.roomBottomBar}`}>
@@ -984,20 +1007,25 @@ export default function Room() {
   const startingRecordingRef = useRef(false);
   /** 회의 중 첨부 — RoomContent 와 공유 (파일만 올려도 문서 탭에 반영) */
   const sharedFilesRef = useRef<MeetingSharedFile[]>([]);
-  const sessionMeetingIdRef = useRef<string | null>(null);
+  const sessionMeetingIdRef = useRef<string | null>(id ? readSessionMeetingId(id) : null);
   /** LiveKit 연결 시각. 생성 시간의 시작점입니다. */
   const roomOpenedAtRef = useRef<number | null>(null);
   /** 회의 중 들어왔던 user id. 저장할 때 닉네임으로 바꿉니다. */
   const attendeeIdsRef = useRef<string[]>([]);
-  /** MeetingChatPanel의 최신 채팅 메시지 미러 — 녹화 저장 시 회의록에 chat_log로 함께 남깁니다. */
+  /** 이번 회의 채팅만. 예전 회의 채팅은 채팅창에는 보이지만 이 회의 요약에는 넣지 않습니다. */
   const chatLogRef = useRef<MeetingChatMessage[]>([]);
+  /** 나가기 전에 MeetingChatPanel이 아직 안 저장한 채팅을 회의 행에 남깁니다. */
+  const chatFlushRef = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
     groupIdRef.current = id;
   }, [id]);
 
-  userIdRef.current = userId;
-  groupNameRef.current = groupName;
+  // 탭을 닫는 스냅샷이 이 effect보다 늦게 읽으므로, 페인트 전에 ref를 맞춰 둡니다.
+  useLayoutEffect(() => {
+    userIdRef.current = userId;
+    groupNameRef.current = groupName;
+  }, [userId, groupName]);
 
   // 탭이 꺼지기 직전에 회의 행·채팅을 보관분에 남깁니다. 상태는 recording이라 다음 입장에서 업로드를 물어봅니다.
   useEffect(() => {
@@ -1204,7 +1232,8 @@ export default function Room() {
       await patchLocalRecording(recordingId, {
         status: 'pending_upload',
         meetingId: sessionMeetingIdRef.current,
-        title: recordingTitleFromDate(stored?.date ?? ''),
+        // 날짜 대신, 종료 시점에 열려 있던 화이트보드 이름을 회의 제목으로 둡니다.
+        title: canvasBoardRef.current?.getBoardTitle() || recordingTitleFromDate(stored?.date ?? ''),
         attachments,
         chatLog,
         createdBy,
@@ -1221,7 +1250,7 @@ export default function Room() {
         groupId: gid,
         dateStr,
         mimeType: blob.type || 'video/webm',
-        title: recordingTitleFromDate(dateStr),
+        title: canvasBoardRef.current?.getBoardTitle() || recordingTitleFromDate(dateStr),
         meetingId: sessionMeetingIdRef.current,
         attachments,
         chatLog,
@@ -1325,7 +1354,7 @@ export default function Room() {
 
         const res = await fetch(`${getApiBase()}/api/livekit-token`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: await bearerHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ roomName: id, userName: name, userId: userData.user.id }),
         });
 
@@ -1623,7 +1652,7 @@ export default function Room() {
 
       const result = await persistMeetingRecording();
       if (result.ok) {
-        canvasBoardRef.current?.clearBoard();
+        // 녹화만 저장합니다. 보드를 비우거나 새 보드로 바꾸지 않습니다.
         // 다른 경로가 먼저 저장을 끝낸 경우에는 배너 안내만 남기고 alert는 겹치지 않습니다.
         if (!result.alreadyDone) {
           alert('녹화를 종료하고 회의록에 저장했습니다.\nAI 요약 탭에서 바로 확인할 수 있습니다.');
@@ -1666,7 +1695,20 @@ export default function Room() {
     // 1명만 남았을 때만 녹화를 끝내고 나갑니다. 다른 사람이 있으면 그 사람들 녹화는 이어집니다.
     const isLastParticipant = participantCountRef.current <= 1;
 
+    // 채팅 패널이 아직 떠 있을 때 저장합니다. 저장 화면으로 바꾸면 패널이 사라져 flush를 못 합니다.
+    try {
+      await chatFlushRef.current?.();
+    } catch (err) {
+      console.warn('나가기 전 채팅 저장 실패:', err);
+    }
+
     setSaving(true);
+    // 녹화를 하지 않아도 방금 그린 보드가 그룹 목록에 남도록, 나가기 전에 저장을 끝냅니다.
+    try {
+      await canvasBoardRef.current?.flushBoardWrites();
+    } catch (err) {
+      console.warn('나가기 전 보드 저장 실패:', err);
+    }
     // 이 브라우저가 방을 떠나면 다음 회의 타이머·회의 행이 이전 접속을 쓰지 않게 지웁니다.
     forgetRoomOpened(id);
     forgetSessionMeetingId(id);
@@ -1781,6 +1823,7 @@ export default function Room() {
             sharedFilesRef={sharedFilesRef}
             sessionMeetingIdRef={sessionMeetingIdRef}
             chatLogRef={chatLogRef}
+            chatFlushRef={chatFlushRef}
             onLeave={handleLeave}
             onToggleRecord={toggleRecording}
             onRemoteStartRecording={() => {

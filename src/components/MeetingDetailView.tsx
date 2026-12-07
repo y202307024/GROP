@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Icon from './Icon';
 import styles from './MeetingDetailView.module.css';
 import a from './MeetingDetailAi.module.css';
 import { supabase } from '../services/supabaseClient';
 import { getApiBase } from '../utils/apiBase';
-import { chatLogForSummary } from '../utils/liveMeeting';
+import { bearerHeaders } from '../utils/authHeader';
+import { appendMeetingChat, chatLogForSummary, collectSameDayChat } from '../utils/liveMeeting';
+import { realChatMessages } from '../utils/meetingChat';
 import {
   deleteMeetingRecord,
   formatStorageBytes,
@@ -447,6 +449,8 @@ export default function MeetingDetailView({ meetingId, onBack, backLabel = '회�
   const [editingSummary, setEditingSummary] = useState(false);
   const [summaryInput, setSummaryInput] = useState('');
   const [aiLoading, setAiLoading] = useState(false);
+  /** 채팅 기록 카드의 생성 버튼. 요약 생성과는 따로 돕니다. */
+  const [chatSaving, setChatSaving] = useState(false);
   const [aiStep, setAiStep] = useState('');
   const [playbackUrl, setPlaybackUrl] = useState<string | null>(null);
   const [playbackError, setPlaybackError] = useState('');
@@ -466,43 +470,99 @@ export default function MeetingDetailView({ meetingId, onBack, backLabel = '회�
   const [duration, setDuration] = useState(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const seekPrimedRef = useRef(false);
+  // 회의가 바뀌면 이전 조회 결과는 버리기 위해 세대 번호를 올립니다.
+  const fetchGen = useRef(0);
 
   const activeIndex = findActiveChapterIndex(chapters, currentTime);
-
-  useEffect(() => {
-    // 회의가 바뀌면 이전 회의 상태가 남지 않도록 초기화하고 다시 불러옵니다.
-    seekPrimedRef.current = false;
+  const [seenMeetingId, setSeenMeetingId] = useState(meetingId);
+  // 회의가 바뀌면 이전 회의의 재생·요약 편집 상태를 비웁니다.
+  if (meetingId !== seenMeetingId) {
+    setSeenMeetingId(meetingId);
     setEditingSummary(false);
     setCurrentTime(0);
     setDuration(0);
-    setLoading(true);
-    fetchMeeting();
+    if (!meetingId) {
+      setMeeting(null);
+      setSummaryInput('');
+      setChapters([]);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+  }
+
+  // effect보다 위에 둡니다. 아래에서 선언하면 회의가 바뀔 때 이 조회를 따라가지 못한다고 린트가 봅니다.
+  const fetchMeeting = useCallback(async () => {
+    // 선택된 회의가 없으면 렌더에서 이미 빈 상태로 맞춰 둡니다.
+    const gen = ++fetchGen.current;
+    if (!meetingId) return;
+    const { data } = await supabase
+      .from('meetings')
+      .select('*')
+      .eq('id', meetingId)
+      .single();
+    if (gen !== fetchGen.current) return;
+    if (data) {
+      // 목록은 녹화가 있는 행만 보여 줍니다. 채팅은 같은 날의 다른 행에 있을 수 있어 그 기록을 이 회의에 붙입니다.
+      let chatLog = data.chat_log;
+      if (data.group_id && data.date) {
+        const collected = await collectSameDayChat(data.group_id, data.date);
+        if (gen !== fetchGen.current) return;
+        if (collected.length > 0) {
+          const ownIds = new Set(realChatMessages(data.chat_log).map((msg) => msg.id));
+          const missing = collected.filter((msg) => !ownIds.has(msg.id));
+          if (missing.length > 0) await appendMeetingChat(data.id, missing);
+          chatLog = collected;
+        }
+      }
+      if (gen !== fetchGen.current) return;
+      setMeeting({ ...data, chat_log: chatLog });
+      setSummaryInput(data.summary || '');
+      setChapters(normalizeChapters(data.chapters));
+    } else {
+      setMeeting(null);
+    }
+    setLoading(false);
   }, [meetingId]);
 
   useEffect(() => {
-    const groupId = meeting?.group_id;
-    if (!groupId) {
-      setGroupName('');
-      return;
-    }
+    // 회의가 바뀌면 이전 조회 결과는 세대 번호로 버리고 다시 불러옵니다.
+    seekPrimedRef.current = false;
+    if (!meetingId) return;
+    void fetchMeeting();
+  }, [meetingId, fetchMeeting]);
+
+  const detailGroupId = meeting?.group_id ?? '';
+  const [seenDetailGroupId, setSeenDetailGroupId] = useState(detailGroupId);
+  if (detailGroupId !== seenDetailGroupId) {
+    setSeenDetailGroupId(detailGroupId);
+    if (!detailGroupId) setGroupName('');
+  }
+
+  useEffect(() => {
+    if (!detailGroupId) return;
     let cancelled = false;
     void supabase
       .from('groups')
       .select('name')
-      .eq('id', groupId)
+      .eq('id', detailGroupId)
       .maybeSingle()
       .then(({ data }) => {
         if (!cancelled) setGroupName(data?.name?.trim() || '—');
       });
     return () => { cancelled = true; };
-  }, [meeting?.group_id]);
+  }, [detailGroupId]);
+
+  const canLoadNicknames = Boolean(meeting?.group_id);
+  const [seenNicknameGate, setSeenNicknameGate] = useState(canLoadNicknames);
+  if (canLoadNicknames !== seenNicknameGate) {
+    setSeenNicknameGate(canLoadNicknames);
+    if (!canLoadNicknames) setNicknames([]);
+  }
 
   useEffect(() => {
     const groupId = meeting?.group_id;
-    if (!groupId || !meeting) {
-      setNicknames([]);
-      return;
-    }
+    if (!groupId || !meeting) return;
     let cancelled = false;
     // 팀원 목록과 같은 프로필 닉네임을 가져옵니다. 본인 행만 보이는 테이블을 직접 읽지 않습니다.
     void supabase.rpc('get_group_members_with_profiles', { p_group_id: groupId }).then(({ data }) => {
@@ -517,15 +577,22 @@ export default function MeetingDetailView({ meetingId, onBack, backLabel = '회�
     return () => { cancelled = true; };
   }, [meeting]);
 
-  useEffect(() => {
-    const videoKey = meeting?.video_key?.trim() || '';
-    const videoUrl = meeting?.video_url?.trim() || '';
-    // R2 키가 있으면 재생 주소를 다시 받고, 없으면 예전 /videos 경로를 그대로 씁니다.
+  const videoKey = meeting?.video_key?.trim() || '';
+  const videoUrl = meeting?.video_url?.trim() || '';
+  const videoSource = `${videoKey}\0${videoUrl}`;
+  const [seenVideoSource, setSeenVideoSource] = useState(videoSource);
+  // 영상이 없는 회의로 바뀌면 재생 주소를 비웁니다.
+  if (videoSource !== seenVideoSource) {
+    setSeenVideoSource(videoSource);
     if (!videoKey && !videoUrl) {
       setPlaybackUrl(null);
       setPlaybackError('');
-      return;
     }
+  }
+
+  useEffect(() => {
+    // R2 키가 있으면 재생 주소를 다시 받고, 없으면 디스크 경로로 짧은 주소를 받습니다.
+    if (!videoKey && !videoUrl) return;
     let mounted = true;
     void resolveMeetingVideoUrl(videoUrl, videoKey).then((url) => {
       if (!mounted) return;
@@ -536,31 +603,7 @@ export default function MeetingDetailView({ meetingId, onBack, backLabel = '회�
       setPlaybackError(err instanceof Error ? err.message : '녹화 파일을 불러올 수 없습니다.');
     });
     return () => { mounted = false; };
-  }, [meeting?.video_url, meeting?.video_key]);
-
-  const fetchMeeting = async () => {
-    // 선택된 회의가 없으면(id가 null) 서버 조회 없이 바로 빈 상태로 둡니다.
-    if (!meetingId) {
-      setMeeting(null);
-      setSummaryInput('');
-      setChapters([]);
-      setLoading(false);
-      return;
-    }
-    const { data } = await supabase
-      .from('meetings')
-      .select('*')
-      .eq('id', meetingId)
-      .single();
-    if (data) {
-      setMeeting(data);
-      setSummaryInput(data.summary || '');
-      setChapters(normalizeChapters(data.chapters));
-    } else {
-      setMeeting(null);
-    }
-    setLoading(false);
-  };
+  }, [videoKey, videoUrl]);
 
   /** 용량 옆 제거. 이 회의 탭(요약·영상·기록)을 통째로 지우고 목록으로 돌아갑니다. */
   const removeRecording = async () => {
@@ -641,6 +684,23 @@ export default function MeetingDetailView({ meetingId, onBack, backLabel = '회�
     video.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
+  /** 같은 날 회의에 남은 채팅을 이 기록으로 모읍니다. 채팅이 없으면 안내만 합니다. */
+  const buildChatRecord = async () => {
+    if (!meeting?.id || !meeting.group_id || !meeting.date || chatSaving) return;
+    setChatSaving(true);
+    try {
+      const collected = await collectSameDayChat(meeting.group_id, meeting.date);
+      if (collected.length === 0) {
+        alert('이 회의에 저장된 채팅이 없어요.\n회의방에서 나눈 채팅이 있어야 기록이 만들어집니다.');
+        return;
+      }
+      await appendMeetingChat(meeting.id, collected);
+      setMeeting({ ...meeting, chat_log: collected });
+    } finally {
+      setChatSaving(false);
+    }
+  };
+
   // AI 요약 생성 (챕터 포함)
   const generateAiSummary = async () => {
     if (!meeting) return;
@@ -662,7 +722,7 @@ export default function MeetingDetailView({ meetingId, onBack, backLabel = '회�
       const videoKey = meeting.video_key?.trim();
       const res = await fetch(`${getApiBase()}/api/summarize`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await bearerHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           ...(videoKey ? { videoKey } : { videoUrl: meeting.video_url }),
           chatLog: chatLogForSummary(meeting.chat_log),
@@ -931,7 +991,7 @@ export default function MeetingDetailView({ meetingId, onBack, backLabel = '회�
         key: 'chat',
         title: '채팅 기록',
         desc: '회의 중 주고받은 채팅을 저장해요.',
-        // 저장된 채팅이 생기면(chatMessages) 자동으로 "생성 완료"가 되고 다운로드가 켜집니다
+        // 저장된 채팅이 생기면 저장 완료가 되고 다운로드가 켜집니다. 생성은 같은 날 채팅을 이 회의에 모읍니다.
         done: hasChat,
         statusText: hasChat ? '저장 완료' : '저장된 기록이 없어요',
         canRegenerate: false,
@@ -1043,10 +1103,20 @@ export default function MeetingDetailView({ meetingId, onBack, backLabel = '회�
                       <button
                         type="button"
                         className={a.regenButton}
-                        onClick={generateAiSummary}
-                        disabled={!f.canRegenerate || aiLoading || editingSummary || !meeting}
+                        onClick={() => {
+                          // 채팅 기록은 요약을 다시 만들지 않고, 같은 날 채팅을 이 회의에 모읍니다.
+                          if (f.key === 'chat') void buildChatRecord();
+                          else void generateAiSummary();
+                        }}
+                        disabled={
+                          f.key === 'chat'
+                            ? hasChat || chatSaving || !meeting
+                            : !f.canRegenerate || aiLoading || editingSummary || !meeting
+                        }
                       >
-                        {aiLoading && f.canRegenerate ? '만드는 중...' : f.done ? '다시 생성' : '생성'}
+                        {f.key === 'chat'
+                          ? (chatSaving ? '만드는 중...' : hasChat ? '다시 생성' : '생성')
+                          : (aiLoading && f.canRegenerate ? '만드는 중...' : f.done ? '다시 생성' : '생성')}
                       </button>
                       <button type="button" className={a.downloadButton} onClick={f.onDownload} disabled={!f.onDownload}>
                         <Icon name="download" />
@@ -1059,7 +1129,7 @@ export default function MeetingDetailView({ meetingId, onBack, backLabel = '회�
                   type="button"
                   className={a.downloadAll}
                   onClick={downloadAll}
-                  disabled={!hasSummary && !hasTranscript}
+                  disabled={!hasSummary && !hasTranscript && !hasChat}
                 >
                   <Icon name="download" />
                   전체 파일 다운로드
